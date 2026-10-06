@@ -10,8 +10,8 @@ from Config import (
     DAILY_LOGS_DIR,
     SUMMARY_DIR,
     SUMMARY_IGNORED_APPS,
-    WARNINGS_LOG,
 )
+from App_Log import log
 
 '''
 handles all CSV persistence: creating per-month data/monthly_summaries/Summarized_Activities_<MM>_<YYYY>.csv
@@ -29,10 +29,8 @@ SUMMARY_PREFIX = "Summarized_Activities_"
 
 
 def _log_warning(message):
-    """Print a warning and append it to warnings.log. Used for edge cases that should never happen."""
-    print(f"WARNING: {message}")
-    with open(WARNINGS_LOG, "a") as f:
-        f.write(f"{datetime.now().isoformat()} {message}\n")
+    """Log a warning to activity_tracker.log. Used for edge cases that should never happen."""
+    log(f"WARNING: {message}")
 
 
 def ensure_data_dir():

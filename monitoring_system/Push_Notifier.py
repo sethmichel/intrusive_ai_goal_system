@@ -1,4 +1,3 @@
-import json
 import os
 import threading
 import time
@@ -6,21 +5,21 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from Blocked_Content import load_blocked_items, load_blocked_message
 from Config import (
-    CATEGORIZING_ITEMS_PATH,
+    BLOCKED_CONTENT_PATH,
     PUSH_SECRETS_PATH,
-    BLOCKED_CATEGORY,
-    BLOCKED_NOTIFICATION_MESSAGE,
     BLOCKED_NOTIFICATION_PRIORITY,
     BLOCKED_REPEAT_SECONDS,
     BLOCKED_MIN_GAP_SECONDS,
 )
 
 '''
-sends a Pushover notification to the phone when the focused app/website is listed under the
-"Blocked Content" category of data/Categorizing_Items.json. Notifies on entering a blocked item,
+sends a Pushover notification to the phone when the focused app/website is in the blocked-content
+file (BLOCKED_CONTENT_PATH, outside the repo -- see Blocked_Content.py). Notifies on entering a blocked item,
 then again every BLOCKED_REPEAT_SECONDS while it stays focused. Sends run on a daemon thread so
-a slow or offline network never stalls the polling loop.
+a slow or offline network never stalls the polling loop. The notification text is also read from
+the blocked-content file (it's sensitive too); if it's missing, nothing is sent.
 
 Credentials are read from PUSH_SECRETS_PATH (outside the repo, "USER_KEY = ..." / "API_TOKEN = ..."
 lines). If that file is missing or incomplete, notifications are disabled and the tracker runs as normal.
@@ -82,30 +81,30 @@ def _send_async(message, priority):
 
 
 class BlockedContentNotifier:
-    """Call check(app, website) every poll. Reloads the blocked list whenever the JSON file changes."""
+    """Call check(app, website) every poll. Reloads the blocked list and message whenever their file changes."""
 
     def __init__(self):
         self._blocked = set()
+        self._message = None
         self._mtime = None
         self._current_key = None  # blocked item currently focused, or None
         self._last_sent = None    # time.monotonic() of the last notification
 
     def _reload_if_changed(self):
         try:
-            mtime = os.path.getmtime(CATEGORIZING_ITEMS_PATH)
+            mtime = os.path.getmtime(BLOCKED_CONTENT_PATH)
         except OSError:
             self._blocked = set()
+            self._message = None
             self._mtime = None
             return
         if mtime == self._mtime:
             return
         self._mtime = mtime
-        try:
-            with open(CATEGORIZING_ITEMS_PATH, "r", encoding="utf-8") as f:
-                items = json.load(f).get(BLOCKED_CATEGORY, {})
-        except (OSError, ValueError, AttributeError):
-            items = {}
-        self._blocked = {name.lower() for name in items} if isinstance(items, dict) else set()
+        self._blocked = {name.lower() for name in load_blocked_items()}
+        self._message = load_blocked_message()
+        if self._blocked and self._message is None:
+            print("Blocked-content notifications disabled: no notification message in the blocked-content file.")
 
     def _match(self, app, website):
         """Return the blocked entry matching this activity, or None. Websites also match on
@@ -130,6 +129,8 @@ class BlockedContentNotifier:
         entered = key != self._current_key
         self._current_key = key
         since_last = float("inf") if self._last_sent is None else now - self._last_sent
+        if self._message is None:
+            return
         if (entered and since_last >= BLOCKED_MIN_GAP_SECONDS) or since_last >= BLOCKED_REPEAT_SECONDS:
             self._last_sent = now
-            _send_async(BLOCKED_NOTIFICATION_MESSAGE, BLOCKED_NOTIFICATION_PRIORITY)
+            _send_async(self._message, BLOCKED_NOTIFICATION_PRIORITY)

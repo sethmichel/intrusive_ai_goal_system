@@ -3,23 +3,23 @@ import os
 import sys
 import tkinter as tk
 import traceback
-from datetime import date, datetime
+from datetime import date
 from tkinter import messagebox, ttk
 from tkinter import font as tkfont
 
 GUI_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(GUI_DIR)
-LOG_PATH = os.path.join(GUI_DIR, "gui.log")
 sys.path.insert(0, os.path.join(REPO_DIR, "monitoring_system"))
 sys.path.insert(0, os.path.join(REPO_DIR, "goal_system"))
 
+from App_Log import log, send_output_to_log
+
 # opened from the tray it runs under pythonw.exe, where stdout/stderr are None and tracebacks
-# would vanish -- keep them in a log file instead
-if sys.stdout is None or sys.stderr is None:
-    sys.stdout = sys.stderr = open(LOG_PATH, "a", buffering=1)
+# would vanish -- keep them in the shared log file instead
+send_output_to_log()
 
 import goals
-from Config import BLOCKED_CATEGORY
+from Config import BLOCKED_CATEGORY, LOG_PATH
 from Summary_Reader import (DAY_ABBREVIATIONS, category_totals, format_day_label, get_range_options,
                             load_summary)
 from Tracker import acquire_single_instance_lock
@@ -33,7 +33,8 @@ from the top bar:
   - Goal History:   past goals with their due date and whether they were done on time.
   - Monitoring Data: a dropdown (this week / this month / last 14 days); picking an option
                     jumps straight to a summary of apps + websites for that range, read from the
-                    monitoring system's monthly summary CSVs, with per-category totals above it.
+                    monitoring system's monthly summary CSVs, with per-category totals above it
+                    and a search box that filters the table as you type.
 Run via RUN_GUI.py at the repo root (or `python gui/app.py`); the tray app (computer_app/launcher.py)
 opens it the same way. Only one window at a time: starting it again focuses the open one.
 '''
@@ -47,7 +48,7 @@ COLOR_TEXT = "#1f1f1f"
 COLOR_DONE = "#a0a0a0"
 COLOR_OVERDUE = "#c62828"
 COLOR_OVERDUE_BG = "#fdecea"
-COLOR_BLOCKED_BG = "#ffd6d6"  # monitoring rows in Categorizing_Items.json's blocked category
+COLOR_BLOCKED_BG = "#ffd6d6"  # monitoring rows in the blocked category (from the blocked-content file)
 COLOR_ROW_BORDER = "#e6e6e6"
 COLOR_MUTED = "#6b6b6b"
 CATEGORIES_PER_ROW = 2  # monitoring screen's category-totals panel
@@ -283,6 +284,22 @@ class MonitoringScreen(ttk.Frame):
         # per-category totals, CATEGORIES_PER_ROW to a row; hidden when the range has no data
         self.category_panel = ttk.Frame(self)
 
+        # filters the table as you type (case-insensitive, matches anywhere in the name). It only
+        # filters the already-loaded entries, so it's cheap enough to rerun on every keystroke.
+        # The query is kept when switching ranges.
+        self.entries = []
+        self.search_row = search_row = ttk.Frame(self)
+        search_row.pack(fill="x", padx=16, pady=(0, 8))
+        ttk.Label(search_row, text="Search:").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self._fill_table())
+        search_entry = ttk.Entry(search_row, textvariable=self.search_var, width=32)
+        search_entry.pack(side="left", padx=(8, 8))
+        search_entry.bind("<Escape>", lambda e: self.search_var.set(""))
+        ttk.Button(search_row, text="Clear", command=lambda: self.search_var.set("")).pack(side="left")
+        self.match_label = ttk.Label(search_row, style="CategoryTime.TLabel")
+        self.match_label.pack(side="left", padx=(16, 0))
+
         self.table = table = ttk.Frame(self)
         table.pack(fill="both", expand=True, padx=16, pady=(0, 16))
         self.tree = ttk.Treeview(table, columns=("name", "kind", "time"), show="headings")
@@ -306,11 +323,8 @@ class MonitoringScreen(ttk.Frame):
             self.heading.configure(text=f"Monitoring Data: {label} ({format_due(start, today)} – {format_due(end, today)})")
 
         entries, days_with_data = load_summary(start, end)
-        self.tree.delete(*self.tree.get_children())
-        for entry in entries:
-            tags = ("blocked",) if entry["kind"] == BLOCKED_CATEGORY else ()
-            self.tree.insert("", "end", values=(entry["name"], entry["kind"], format_seconds(entry["seconds"])),
-                             tags=tags)
+        self.entries = entries
+        self._fill_table()
 
         self._show_category_totals(entries)
         if entries:
@@ -321,6 +335,27 @@ class MonitoringScreen(ttk.Frame):
         else:
             self.summary.configure(text="No summarized data for this range. Days get summarized after they end "
                                         "(at midnight, or the next time the tracker starts).")
+
+    def _fill_table(self):
+        """Show self.entries in the table, narrowed to names containing the search text."""
+        query = self.search_var.get().strip().lower()
+        shown = [e for e in self.entries if query in e["name"].lower()] if query else self.entries
+
+        self.tree.delete(*self.tree.get_children())
+        for entry in shown:
+            tags = ("blocked",) if entry["kind"] == BLOCKED_CATEGORY else ()
+            self.tree.insert("", "end", values=(entry["name"], entry["kind"], format_seconds(entry["seconds"])),
+                             tags=tags)
+        self.tree.yview_moveto(0)
+
+        if not query:
+            self.match_label.configure(text="")
+        elif shown:
+            match_word = "match" if len(shown) == 1 else "matches"
+            self.match_label.configure(
+                text=f"{len(shown)} {match_word} · {format_seconds(sum(e['seconds'] for e in shown))}")
+        else:
+            self.match_label.configure(text="No matches")
 
     def _show_category_totals(self, entries):
         for child in self.category_panel.winfo_children():
@@ -338,7 +373,7 @@ class MonitoringScreen(ttk.Frame):
                 row=row, column=pair * 2, sticky="w", padx=(0 if pair == 0 else 32, 8), pady=1)
             ttk.Label(self.category_panel, text=format_seconds(seconds), style=time_style).grid(
                 row=row, column=pair * 2 + 1, sticky="w", pady=1)
-        self.category_panel.pack(anchor="w", padx=16, pady=(0, 10), before=self.table)
+        self.category_panel.pack(anchor="w", padx=16, pady=(0, 10), before=self.search_row)
 
 
 class App(tk.Tk):
@@ -434,8 +469,7 @@ class App(tk.Tk):
 
 
 def log_error(what, exc_type, exc_value, exc_tb):
-    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {what}")
-    traceback.print_exception(exc_type, exc_value, exc_tb)
+    log(f"{what}\n{''.join(traceback.format_exception(exc_type, exc_value, exc_tb))}")
 
 
 def focus_existing_window():

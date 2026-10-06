@@ -8,8 +8,10 @@ server/accountability.db-wal
 server/accountability.db-shm
 server/venv/
 
+# runtime log (tray, tracker, GUI)
+activity_tracker.log
+
 # computer app runtime
-computer_app/launcher.log
 computer_app/icon.ico
 
 # phone app
@@ -24,5 +26,3 @@ goal_system/data
 
 __pycache__/
 
-# gui runtime
-gui/gui.log

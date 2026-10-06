@@ -47,8 +47,10 @@ the repo folder breaks the shortcuts until you rerun the script.
 
 If the tracker or the tray crashes, a popup says so and the app exits when you
 click OK. Nothing restarts it until your next login. Tracebacks go to
-`computer_app/launcher.log` (tray + tracker) and `gui/gui.log` (GUI). Both are
-only written when running windowless under pythonw.
+`activity_tracker.log` at the repo root, the one log file for the tray, tracker,
+and GUI (see `monitoring_system/App_Log.py`). Under pythonw all printed output
+goes there too; from a terminal, prints stay on screen but logged errors and
+warnings still land in the file.
 
 A GUI error doesn't stop monitoring. A failed button click shows an error popup
 and the window stays open. If the whole window crashes, you get a popup, and

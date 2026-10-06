@@ -3,6 +3,7 @@ import json
 import os
 from datetime import date, timedelta
 
+from Blocked_Content import load_blocked_items
 from Config import CATEGORIZING_ITEMS_PATH, BLOCKED_CATEGORY
 from Storage import get_summary_csv_path
 
@@ -15,7 +16,8 @@ last December's file). Only already-summarized days are shown -- today's live da
 isn't summarized until the day ends, so it never appears here.
 App and website names are relabeled here using data/Categorizing_Items.json (e.g.
 "risk of rain 2.exe" shows as "Risk of Rain 2" of kind "Game", "instagram.com" as "Instagram" of
-kind "Social Media"); the summary files themselves keep the raw names.
+kind "Social Media"); the summary files themselves keep the raw names. The blocked category isn't
+in that file -- it comes from the blocked-content file outside the repo (see Blocked_Content.py).
 '''
 
 DAY_ABBREVIATIONS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -69,20 +71,26 @@ def category_kind(category):
 
 
 def _load_categories():
-    """Categorizing_Items.json as a dict, or {} if the file is missing or malformed."""
+    """Categorizing_Items.json as a dict ({} if missing or malformed), with BLOCKED_CATEGORY added
+    last from the blocked-content file. A BLOCKED_CATEGORY key left in Categorizing_Items.json is
+    ignored -- the blocked-content file is the only source, so notifications and the GUI agree."""
     try:
         with open(CATEGORIZING_ITEMS_PATH, "r", encoding="utf-8") as f:
             categories = json.load(f)
     except (OSError, ValueError):
-        return {}
-    return categories if isinstance(categories, dict) else {}
+        categories = {}
+    if not isinstance(categories, dict):
+        categories = {}
+    categories.pop(BLOCKED_CATEGORY, None)
+    categories[BLOCKED_CATEGORY] = load_blocked_items()
+    return categories
 
 
 def load_categorized_items():
-    """Read Categorizing_Items.json into {"risk of rain 2.exe": ("Game", "Risk of Rain 2"),
-    "instagram.com": ("Social Media", "Instagram"), ...}. Keys can be process names or websites.
-    Top-level keys are categories; "Games" becomes the kind "Game". Returns {} if the file
-    is missing or malformed so the GUI falls back to raw names."""
+    """Read Categorizing_Items.json + the blocked-content file into
+    {"risk of rain 2.exe": ("Game", "Risk of Rain 2"), "instagram.com": ("Social Media", "Instagram"), ...}. Keys can be process names or websites.
+    Top-level keys are categories; "Games" becomes the kind "Game". Returns {} if the files
+    are missing or malformed so the GUI falls back to raw names."""
     lookup = {}
     for category, items in _load_categories().items():
         if not isinstance(items, dict):
@@ -141,8 +149,8 @@ def load_summary(start, end):
 
 
 def category_totals(entries):
-    """Sum load_summary() entries per Categorizing_Items.json category, in the JSON's order, with
-    UNCATEGORIZED (plain apps/websites) last: [("Games", 11520), ("Work", 0), ..., ("Uncategorized", 900)].
+    """Sum load_summary() entries per category, in Categorizing_Items.json's order, then BLOCKED_CATEGORY,
+    then UNCATEGORIZED (plain apps/websites): [("Games", 11520), ("Work", 0), ..., ("Uncategorized", 900)].
     Every category is listed, even at 0 seconds."""
     categories = [c for c, items in _load_categories().items() if isinstance(items, dict)]
     by_kind = {}

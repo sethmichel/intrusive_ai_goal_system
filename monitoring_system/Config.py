@@ -31,13 +31,18 @@ DAILY_LOGS_DIR = os.path.join(DATA_DIR, "daily_activity_logs")
 SUMMARY_DIR = os.path.join(DATA_DIR, "monthly_summaries")
 # display names + categories for raw process names, applied only when the GUI reads summaries
 CATEGORIZING_ITEMS_PATH = os.path.join(DATA_DIR, "Categorizing_Items.json")
-WARNINGS_LOG = os.path.join(BASE_DIR, "warnings.log")
+# the one log file for the whole program (tray, tracker, GUI), at the repo root -- see App_Log.py
+LOG_PATH = os.path.normpath(os.path.join(BASE_DIR, "..", "activity_tracker.log"))
 
 # ── blocked-content push notifications (Push_Notifier.py) ──
 # Pushover credentials live outside the repo, in ALL_CODE/secrets/
 PUSH_SECRETS_PATH = os.path.join(BASE_DIR, "..", "..", "secrets", "Push_Notification_SECRETS.txt")
-BLOCKED_CATEGORY = "Blocked Content"  # top-level key in Categorizing_Items.json
-BLOCKED_NOTIFICATION_MESSAGE = "Stop what you're doing - this is on your blocked list."  # TODO: final wording
+# the blocked-content list also lives outside the repo (treated like an API key) -- read it only
+# through Blocked_Content.load_blocked_items()
+BLOCKED_CONTENT_PATH = os.path.join(BASE_DIR, "..", "..", "secrets", "activity_tracker_blocked_content.json")
+BLOCKED_CATEGORY = "Blocked Content"  # top-level key in the blocked-content file, and its category name in the GUI
+# the notification text is sensitive too, so it's in the blocked-content file under this key, not here
+BLOCKED_MESSAGE_KEY = "Notification Message"
 BLOCKED_NOTIFICATION_PRIORITY = 1  # Pushover priority, see Push_Notifier.py
 BLOCKED_REPEAT_SECONDS = 300  # re-notify this often while a blocked item stays focused
 BLOCKED_MIN_GAP_SECONDS = 30  # never notify more often than this (stops tab-flipping spam)

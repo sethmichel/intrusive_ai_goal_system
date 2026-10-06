@@ -4,7 +4,6 @@ import subprocess
 import sys
 import threading
 import traceback
-from datetime import datetime
 
 '''
 The always-on Windows piece: starts at logon (install_startup.ps1 puts a pythonw.exe shortcut in
@@ -29,7 +28,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(BASE_DIR)
 MONITORING_DIR = os.path.join(REPO_DIR, "monitoring_system")
 RUN_GUI_PATH = os.path.join(REPO_DIR, "RUN_GUI.py")
-LOG_PATH = os.path.join(BASE_DIR, "launcher.log")
 APP_NAME = "Activity Tracker"
 TRAY_LOCK_NAME = "ActivityTracker_Tray_SingleInstance"
 
@@ -44,16 +42,14 @@ IDYES = 6
 
 sys.path.insert(0, MONITORING_DIR)
 
+from App_Log import log, send_output_to_log
+from Config import LOG_PATH
+
 # under pythonw.exe stdout/stderr are None and any print() would crash the
-# tracker thread -- send everything to a log file instead
-if sys.stdout is None or sys.stderr is None:
-    sys.stdout = sys.stderr = open(LOG_PATH, "a", buffering=1)
+# tracker thread -- send everything to the shared log file instead
+send_output_to_log()
 
 _crash_lock = threading.Lock()
-
-
-def log(message):
-    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}", flush=True)  # flush: fatal paths os._exit right after
 
 
 def message_box(text, flags):
