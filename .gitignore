@@ -1,4 +1,3 @@
-# secrets / per-machine config (copy the .example files instead)
 client_config.json
 server/config.json
 
@@ -10,9 +9,14 @@ server/venv/
 
 # runtime log (tray, tracker, GUI)
 activity_tracker.log
+gui/gui.log
+computer_app/launcher.log
 
 # computer app runtime
 computer_app/icon.ico
+# ActivityTracker.exe build output (computer_app/build_exe.py)
+computer_app/dist/
+computer_app/build/
 
 # phone app
 phone_app/node_modules/

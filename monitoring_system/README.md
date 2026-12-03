@@ -63,18 +63,18 @@ timestamp,app,url
 2026-07-02T15:21:06.991947,cursor.exe,
 2026-07-02T15:22:22.010657,explorer.exe,
 2026-07-02T15:22:25.011711,searchhost.exe,
-2026-07-02T15:22:28.013218,steam.exe,
+2026-07-02T15:22:28.013218,gamelauncher.exe,
 2026-07-02T15:22:34.014906,cursor.exe,
-2026-07-02T15:22:40.016634,steamwebhelper.exe,
+2026-07-02T15:22:40.016634,launcherhelper.exe,
 2026-07-02T15:22:52.019143,windowsterminal.exe,
-2026-07-02T15:22:55.020843,steamwebhelper.exe,
-2026-07-02T15:23:07.025152,slay the spire 2.exe,
+2026-07-02T15:22:55.020843,launcherhelper.exe,
+2026-07-02T15:23:07.025152,example game.exe,
 2026-07-02T15:23:13.027245,cursor.exe,
-2026-07-02T15:23:16.028223,slay the spire 2.exe,
-2026-07-02T15:23:19.030031,steamwebhelper.exe,
+2026-07-02T15:23:16.028223,example game.exe,
+2026-07-02T15:23:19.030031,launcherhelper.exe,
 2026-07-02T15:23:22.036403,windowsterminal.exe,
 2026-07-02T15:23:28.043396,cursor.exe,
-2026-07-02T15:23:46.047717,brave.exe,https://www.youtube.com/watch?v=7RqD2ClRUEc
+2026-07-02T15:23:46.047717,brave.exe,https://www.youtube.com/watch?v=VIDEOID
 2026-07-02T15:23:55.049792,cursor.exe,
 
 the summarizing function is only called on a day that's already over. so if the user opens the app the next day it would summarize this example data. it looks at seconds between rows timestamps and makes main.csv. if a session crosses midnight then that day's csv ends and a new days csv starts. It would write this to main.csv: date,app,website,duration,url.

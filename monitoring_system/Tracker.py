@@ -1,10 +1,13 @@
 import ctypes
+import os
+from collections import namedtuple
 from ctypes import wintypes
 
 '''
-low-level Windows window-tracking logic: it uses ctypes to call Win32 APIs (GetForegroundWindow, QueryFullProcessImageNameW, etc.) 
-to get the current foreground process name/title, and has helpers is_browser() / is_new_tab_url() to classify browsers and filter 
-out new-tab pages
+low-level Windows window-tracking logic: it uses ctypes to call Win32 APIs (GetForegroundWindow, QueryFullProcessImageNameW, etc.)
+to get the current foreground process name/title, and has helpers is_browser() / is_new_tab_url() to classify browsers and filter
+out new-tab pages. Also seconds_since_last_input() (GetLastInputInfo: any key press, mouse move or click) for work mode's
+inactivity check, and is_windows_app() for work mode's "Windows itself is always allowed" rule.
 '''
 
 
@@ -12,6 +15,21 @@ user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+# hwnd/pid identify the exact window and process; exe_path is the full image path; process_name is its
+# lowercased file name (what the daily CSVs and every list use)
+ForegroundInfo = namedtuple("ForegroundInfo", "hwnd pid process_name exe_path title")
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+user32.GetLastInputInfo.restype = wintypes.BOOL
+kernel32.GetTickCount.restype = wintypes.DWORD
+
+WINDOWS_DIR = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows")).rstrip("\\") + "\\"
 
 KNOWN_BROWSERS = frozenset({
     "chrome.exe",
@@ -36,22 +54,23 @@ NEW_TAB_PATTERNS = frozenset({
 NEW_TAB_LABEL = "blank browser tab"
 
 
-def get_active_window():
-    """Return (process_name, window_title) for the foreground window."""
+def get_foreground_info():
+    """ForegroundInfo for the foreground window, or None if there isn't one or its process can't be
+    read (e.g. the lock screen, or an elevated app's window seen from this non-elevated process)."""
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
-        return None, None
+        return None
 
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     if not pid.value:
-        return None, None
+        return None
 
     h_process = kernel32.OpenProcess(
         PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value
     )
     if not h_process:
-        return None, None
+        return None
 
     try:
         buf = ctypes.create_unicode_buffer(512)
@@ -60,25 +79,58 @@ def get_active_window():
             h_process, 0, buf, ctypes.byref(buf_size)
         )
         if not ok:
-            return None, None
-        process_name = buf.value.rsplit("\\", 1)[-1].lower()
+            return None
+        exe_path = buf.value
     finally:
         kernel32.CloseHandle(h_process)
 
     title_buf = ctypes.create_unicode_buffer(512)
     user32.GetWindowTextW(hwnd, title_buf, 512)
 
-    return process_name, title_buf.value
+    return ForegroundInfo(hwnd, pid.value, exe_path.rsplit("\\", 1)[-1].lower(), exe_path, title_buf.value)
+
+
+def get_active_window():
+    """Return (process_name, window_title) for the foreground window."""
+    info = get_foreground_info()
+    if info is None:
+        return None, None
+    return info.process_name, info.title
+
+
+def seconds_since_last_input():
+    """Seconds since the last key press, mouse move, or click anywhere in this Windows session."""
+    info = _LASTINPUTINFO(ctypes.sizeof(_LASTINPUTINFO), 0)
+    if not user32.GetLastInputInfo(ctypes.byref(info)):
+        return 0.0  # can't tell -> assume someone's there rather than falsely pausing work mode
+    # both are 32-bit millisecond tick counts; the mask keeps the difference right across the 49-day wrap
+    return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
+
+
+def is_windows_app(exe_path):
+    """Whether an executable lives under the Windows folder (C:\\Windows\\...): Windows' own programs,
+    which work mode always allows. Microsoft Store apps show up as ApplicationFrameHost.exe from
+    System32, so they slip through this too (a known, accepted gap)."""
+    return bool(exe_path) and os.path.normcase(exe_path).startswith(WINDOWS_DIR)
 
 
 def is_browser(process_name):
     return process_name in KNOWN_BROWSERS if process_name else False
 
 
+# The extension's own "blocked content" page (chrome-extension://<id>/blocked.html) that it redirects
+# blocked sites to. Treated like a blank tab: it isn't real activity, and logging it would show up as a
+# site named after the extension's random id.
+BLOCKED_PAGE_PREFIX = "chrome-extension://"
+BLOCKED_PAGE_SUFFIX = "/blocked.html"
+
+
 def is_new_tab_url(url):
     if not url:
         return False
     cleaned = url.lower().split("?")[0].split("#")[0].rstrip("/")
+    if cleaned.startswith(BLOCKED_PAGE_PREFIX) and cleaned.endswith(BLOCKED_PAGE_SUFFIX):
+        return True
     return cleaned in NEW_TAB_PATTERNS
 
 

@@ -6,22 +6,31 @@ import threading
 import traceback
 
 '''
-The always-on Windows piece: starts at logon (install_startup.ps1 puts a pythonw.exe shortcut in
-shell:startup, so there's no console window), runs the monitoring tracker in a background thread,
-and sits in the system tray (the ^ overflow area on the taskbar) via pystray.
+The always-on Windows piece: starts at logon (install_startup.ps1 puts a shortcut in shell:startup,
+or with -Lockdown a scheduled task; no console window either way), runs the monitoring tracker in a
+background thread, and sits in the system tray (the ^ overflow area on the taskbar) via pystray.
 
-Tray: left-click opens the GUI (gui/app.py via RUN_GUI.py). Right-click menu: Open / Quit.
-The GUI is its own process, so closing its window only ends the GUI -- the tracker and tray keep
-running. Only "Quit" stops monitoring. The GUI refuses to open a second window and focuses the
-existing one instead, so clicking the tray icon repeatedly never stacks windows.
+Tray: left-click opens the GUI (gui/app.py via RUN_GUI.py). There is no right-click menu and no Quit:
+the icon only shows it's running. The GUI is its own process, so closing its window only ends the GUI --
+the tracker and tray keep running. The only way to stop monitoring is ending ActivityTracker.exe in
+Task Manager (a running work mode session resumes at the next start, credited up to its last save).
+The GUI refuses to open a second window and focuses the existing one instead, so clicking the tray
+icon repeatedly never stacks windows.
 
 Start menu: install_startup.ps1 also adds an "Activity Tracker" Start menu shortcut (searchable)
 that runs this with --open: starts the tray if it isn't running, and opens the GUI either way.
 
-Crashes: if the tracker thread or the tray dies, fatal_crash() logs the traceback, shows an
-error popup, and the process exits once the user clicks OK. Nothing restarts it until next logon.
+--watchdog: what the lockdown scheduled task runs every minute. Starts the tray if it isn't running;
+if it is, exits silently (no GUI).
 
-Manual run:  python launcher.py [--open]   (running it again while it's already up just opens the GUI)
+Crashes: if the tracker thread or the tray dies, fatal_crash() logs the traceback, shows an
+error popup, and the process exits once the user clicks OK. Without lockdown nothing restarts it
+until next logon; with the lockdown task it's back within a minute.
+
+Packaged as ActivityTracker.exe (build_exe.py), the exe runs this same file from the repo, so code
+changes still only need a restart; the GUI is then started as `ActivityTracker.exe --gui`.
+
+Manual run:  python launcher.py [--open | --watchdog]   (running it again while it's up just opens the GUI)
 '''
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -30,15 +39,12 @@ MONITORING_DIR = os.path.join(REPO_DIR, "monitoring_system")
 RUN_GUI_PATH = os.path.join(REPO_DIR, "RUN_GUI.py")
 APP_NAME = "Activity Tracker"
 TRAY_LOCK_NAME = "ActivityTracker_Tray_SingleInstance"
+FROZEN = getattr(sys, "frozen", False)  # running as ActivityTracker.exe (see build_exe.py)
 
 MB_OK = 0x0
-MB_YESNO = 0x4
 MB_ICONERROR = 0x10
-MB_ICONQUESTION = 0x20
-MB_DEFBUTTON2 = 0x100
 MB_SETFOREGROUND = 0x10000
 MB_TOPMOST = 0x40000
-IDYES = 6
 
 sys.path.insert(0, MONITORING_DIR)
 
@@ -87,37 +93,12 @@ def run_tracker():
 
 
 def open_gui(icon=None, item=None):
+    if FROZEN:
+        subprocess.Popen([sys.executable, "--gui"], cwd=REPO_DIR)
+        return
     pythonw = sys.executable.replace("python.exe", "pythonw.exe")
     exe = pythonw if os.path.exists(pythonw) else sys.executable
     subprocess.Popen([exe, RUN_GUI_PATH], cwd=REPO_DIR)
-
-
-def quit_app(icon, item):
-    # pystray runs menu actions inside the tray window's message handler, right after the popup
-    # menu closes, and a dialog opened from there never receives mouse clicks (Yes/No are dead).
-    # So ask from a fresh thread and hand control straight back to pystray. The lock ignores
-    # repeat Quit clicks while the question is already up.
-    if _quit_prompt_lock.acquire(blocking=False):
-        threading.Thread(target=_confirm_quit, args=(icon,), name="quit-prompt", daemon=True).start()
-
-
-def _confirm_quit(icon):
-    try:
-        answer = message_box("Quit and stop monitoring?\n\nIt won't track anything again until your next login "
-                             "(or until you open it from the Start menu).", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2)
-        if answer != IDYES:
-            return
-        log("quit from tray")
-        icon.visible = False  # remove it now; a hard exit can leave a dead icon in the tray until hovered
-        icon.stop()
-        # tracker thread is a daemon and its CSV summarizer heals the missing
-        # end-marker on next start, so a hard exit is safe here
-        os._exit(0)
-    finally:
-        _quit_prompt_lock.release()
-
-
-_quit_prompt_lock = threading.Lock()
 
 
 def make_icon_image(size=64):
@@ -136,13 +117,15 @@ def write_icon_file(path):
     make_icon_image(256).save(path, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (256, 256)])
 
 
-def main(open_on_start=False):
+def main(open_on_start=False, watchdog=False):
     from Tracker import acquire_single_instance_lock
 
     tray_lock = acquire_single_instance_lock(TRAY_LOCK_NAME)
     if tray_lock is None:
-        # already running in the tray: treat launching it again as "open the app"
-        open_gui()
+        # already running in the tray: treat launching it again as "open the app" -- except from the
+        # lockdown task's once-a-minute check, which only makes sure it's running
+        if not watchdog:
+            open_gui()
         return
     if open_on_start:
         open_gui()
@@ -161,17 +144,12 @@ def main(open_on_start=False):
     log("starting tracker + tray")
     threading.Thread(target=run_tracker, name="tracker", daemon=True).start()
 
-    icon = pystray.Icon(
-        "activity_tracker",
-        make_icon_image(),
-        f"{APP_NAME} (monitoring)",
-        menu=pystray.Menu(
-            pystray.MenuItem("Open", open_gui, default=True),  # default = left-click action
-            pystray.MenuItem("Quit", quit_app),
-        ),
-    )
+    # pystray's "invisible menu with a default entry": left-click runs the default item (open the GUI),
+    # and with no visible items there's no right-click menu at all -- so no Quit
+    menu = pystray.Menu(pystray.MenuItem("Open", open_gui, default=True, visible=False))
+    icon = pystray.Icon("activity_tracker", make_icon_image(), f"{APP_NAME} (monitoring)", menu=menu)
     icon.run()
-    # icon.run() only returns if the tray loop ended without going through quit_app
+    # nothing ever stops the tray loop on purpose, so icon.run() returning means it broke
     fatal_crash("The system tray icon stopped unexpectedly.")
 
 
@@ -180,6 +158,6 @@ if __name__ == "__main__":
         write_icon_file(sys.argv[2])
         sys.exit(0)
     try:
-        main(open_on_start="--open" in sys.argv[1:])
+        main(open_on_start="--open" in sys.argv[1:], watchdog="--watchdog" in sys.argv[1:])
     except Exception:
         fatal_crash("Couldn't start.", traceback.format_exc())

@@ -1,6 +1,7 @@
 """
 Generates one loadable extension folder per browser under extension/build/,
-substituting BROWSER_PROCESS into src/background.js and src/manifest.json.
+substituting BROWSER_PROCESS into src/background.js and src/manifest.json
+(any other file in src/, like blocked.html, is copied unchanged).
 
 Run this after any change to src/manifest.json or src/background.js, then hit
 the reload icon for the extension on each browser's extensions page (no need
@@ -36,6 +37,10 @@ def build():
             background_template.replace("__BROWSER_PROCESS__", browser_process),
             encoding="utf-8",
         )
+        # everything else in src/ (e.g. blocked.html) is copied as-is
+        for extra in SRC_DIR.iterdir():
+            if extra.is_file() and extra.name not in ("manifest.json", "background.js"):
+                (out_dir / extra.name).write_bytes(extra.read_bytes())
         print(f"built extension/build/{folder_name}/ ({browser_process})")
 
 

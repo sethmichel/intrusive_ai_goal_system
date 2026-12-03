@@ -80,6 +80,11 @@ def _send_async(message, priority):
     threading.Thread(target=send_push_notification, args=(message, priority), daemon=True).start()
 
 
+def notify(message, priority=0):
+    """Send a push in the background (never blocks, never raises). Silently skipped without credentials."""
+    _send_async(message, priority)
+
+
 class BlockedContentNotifier:
     """Call check(app, website) every poll. Reloads the blocked list and message whenever their file changes."""
 
@@ -105,6 +110,11 @@ class BlockedContentNotifier:
         self._message = load_blocked_message()
         if self._blocked and self._message is None:
             print("Blocked-content notifications disabled: no notification message in the blocked-content file.")
+
+    def is_blocked_app(self, app):
+        """Whether a (non-browser) process name is on the blocked-content list -- for the block overlay."""
+        self._reload_if_changed()
+        return bool(app) and app.lower() in self._blocked
 
     def _match(self, app, website):
         """Return the blocked entry matching this activity, or None. Websites also match on

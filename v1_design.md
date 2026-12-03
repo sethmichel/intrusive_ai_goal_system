@@ -1,3 +1,151 @@
+# v1.5 design - an aggressive v1.0
+(still no pi server support, or phone app)
+
+## current 1.0 features
+- tracks apps and websites, saves their time, user can see them in daily, weekly, monthly times. also catagorizes each item and shows time by category
+    - desktop app and browser extension
+- blocks unwanted content totally
+- paired with a 2nd browser extension in another repo which blocks annoying elements of linkedin, amazon, youtube, facebook, and instagram. this extension also blocks all youtube shorts, all facebook reels, and limits the user to 10 instagram reels every 5 hours.
+
+
+## v1.5 changes
+note that this is windows 11.
+first question: could this be listed places under a different name? it seems to be activity tracker, or python, or pythonw.exe judgeing by task manager.
+
+part 1
+- make this program nearly impossible to turn off
+    - first, how can we make this actually impossible to turn off? right now it has a system tray icon that I can right click for the options "open" or "quit". quit just opens a confirmation menu. open opens the gui. perhaps we can remove the app icon from teh system tray so it can't be closed that way? if so then also remove the confirmation window code and right click options I mentioned. 
+    - searching 'activity tracker' in the start menu shows an uninstall button that takes me to the settings, apps, installed apps menu where you can choose to do something to any downloaded app on the computer. on teh misc apps I see options for modify, advanced options, uninstall. oh, insterestingly activity tracker isn't on the list here for some reason even though I'm viewing "all drives" (I have 2 ssd's). is it under a different name?
+    - task manager. the user right now can open task manager and end the process. is there any way to make this impossible? how do core windows things do it since I can't end some of those? can we at least make it admin required? or if necessary should we have 'end task' instead open a confirmation menu in app which is impossible to confirm and auto closes in 1 second? I'm just trying to figure out how to make this impossible.
+        - gui closed but app open: details has pythonq.exe with the app icon, meaning that's it. startup apps has pythonw.exe but with the normal python symbol. processes has "python" listed with the app icon meaning that's it.
+        - gui open: processes has "python" with 2 subprocesses, one is python with the app icon, the other is "activity tracker". startup apps is the same. details has two different pythonw.exe, one is the python symbol the other is the app symbol.
+
+- if we're successful in making it impossible to turn off, then we need a way to restart it for when I code updates to it. this can be done either by litterally having some way to restart it so it has no downtime, or we block every possible way to turn it off except for entering a code that only my friend has so I'd have to ask them.
+
+- can I give this root access or something? I've heard that university anti cheat software like proctorU or something has root access and that's why it gets protested so much. however, does it present a security risk to give a homemade app root access, as in could it act like a highway for hackers to gain root access via my app?
+
+part 2
+- new 'Work Mode' feature. work mode is a brutal restriction. it blocks absolutly everything (apps and websites) except windows processes, and a preapproved list of apps and websites. I'll need to slowly add more to that list as I find the random app processes I need for work. an example of this is I can only access teh microsoft suit, google drive, codeing tools, unviersity websites, spotify, notepad, my email - and that's it (obvisouly the list would be much longer than that but this example is just to give an idea). for reference, monitoring_system\Blocked_Content.py blocks websites on a sepearate secret list right now.
+
+- total time spend in work mode for that day is shown on the front page of gui when you open the app. it also tracks how long each work mode session was in a file somewhere. I'm not sure the best place in teh ui to put this info, it's fine to leave it out for now. I suppose after the "monitoring data" dropdown, write "todays work mode time: {time}". on the far right of the gui is the work mode button. clicking this button turns the mode on with no confirmation. clicking it again should turn it off but with friction. 
+    - the friction: 1) send a push notification to my phone like we do when I access blocked content. 2) I have to click the confirm button 5 times on the popup confirmation screen. 3) the popup confimation screen shows my total time in work mode for that day, and the session time both as of the popup (so don't bother writing code to keep updating it on this popup screen, just print the time as of the window being made).
+
+part 3
+- inactivity tracking. we need a way to track if the user leaves the room while in focus on something for work - vs code for example while they go eat lunch in another room. I have a external camera I'd be willing to turn on - and if we choose to use the camera for this then work mode would require the camera to be on and for the picture to not be blocked (the camera has a cover over the lens).
+    - how we know the user is there: 1) swapping websites, browser tabs, apps in focus. 2) if the user is on 1 app or whatever for a while then we'd need to rely on how long it's been since they made made a keystroke, mouse movement, or mouse click. do option 2 I guess after 3 minutes of no activity. we only need to see one of them to confirm the user is still there (so order them by how easy they are to check) 3) if we can't detect anything from option 1 or 2, then we need to screenshot the camera or take a picture with the camera (I'm not sure which option is easier), lower it to like 320x240 or something, and run a tiny face dectector like open cs's yunet, or media pipes short range blazeface. if we can't get those options to work for some reason then we can resort to claude haiku. I don't mean code all those image recognitions so we have fallbacks, I mean let's see which of those options is easiest. the whole goal of the image is jsut to see if a human is sitting in front of the camera, no need to see if its the correct human by face details or anything - just is someone there.
+    - if no one's there after we do option 3: pause work mode tracking, subtract the 4 minutes from work time (mentioned in option 2). and make a popup window saying work mode paused, with a resume button and a quit work mode button
+        - resume resumes work mode from that time, it does not restore the 4 minutes we subtracted
+        - quick work mode opens the high friction quit window mentioned in part 2 when we click the main work mode button in the main gui. only when that friction is passed and work mode actually ends to do we close both open windows.
+
+- we need to assess system resource use of part 3, because I may also deploy this on my very weak laptop using its built in camera. but 95% of my time will on my home pc which has power to spare.
+
+## feasability, notes about my ideas
+- the process is pythonw.exe running launcher.py. Startup apps shows pythonw.exe because the shortcut install_startup.ps1 puts in shell:startup points at pythonw.exe. "Activity Tracker" only shows up when the GUI is open because its window has that title. it's not in my uninstall settings page because nothing ever registered it.
+    - **action**: I want it's name to be clear. so package it with PyInstaller as ActivityTracker.exe. Then Task Manager, Startup and Details all show that name.
+
+part 1: hard to turn off
+- I'm the admin so it's basically impossible. a reframe is make as hard as possible, and has high friction / annoying as possible.
+- I can't use protected windows light becauase microsoft hasn't signed my app.
+- I can't make it a critical windows process or link it to something critical because that can blue screen my pc.
+- for processes, end task kills the process outright, we can't have a confirmation window. best I can do is restart it
+- one option would be to downgrade my account to a normal user and give my friend the admin password - but I cant' do that because I need admin persmissions for code work often.
+
+browser extension is killable by the user easily.
+
+root access apps like proctorU use kernel drivers that I can't use - they're microsoft approved.
+
+**main issue** my main idea is that I have a 2nd service as SYSTEM that can restart my program. however any malware i have can hop on that and edit it to get system access for free. that's my onedrive repo and who knows what else. in the age of ai hacking this is a terrible idea. there are ways to minimize the impact of this, but I really think it just presents risk and complicates things such that I wouldn't be able to diagnose any issues.
+
+addition to the work mode idea: the user might take a class on something like kubernetes admin usage or something or need leetcode tutorial videos. so we can approve speific youtube links but default to block all of youtube. similarly, all of linkedin learning should be allowed, but actual linkedin itself should be blocked.
+
+**warning** killing apps could also kill critical processes, this is too risky no matter what the app is. except for a internet browser, that should be fine
+
+**actions**. 
+First, important notes: 
+    - whenever I say "pausing work mode" what i actually mean if the work mode timer stops. all work mode restrictions are still in effect so the user can't just unplug the camera or something to pause work mode and regain access to everything.
+    - my account is an admin account. this can't change as I need admin permissions to do my work.
+    - we're not doing anything that presents a security risk. in the age of ai hacking I do not want to expose myself even if it's "safe"
+
+1. REJECTED: if the process is killed or I guess if it ever stops for any reason, restart it asap, notify my phone. maybe a windows service as SYSTEM that acts as a watchdog to restart it. this is a separate process, so 2 processes.
+    - too much of a security risk to have 2 processes.
+    - what we'll do is one scheduled task, running as you (not SYSTEM, not elevated). It triggers at logon and again every 1 minute, and its only job is "start the tracker if it isn't running." The tracker's existing single-instance lock makes extra starts harmless. There's no second process of ours and no new privileges
+    - this should mean that even if we end the process somehow it'll restart by itself quickly.
+    - this should also replace the startup shortcut. Today you can disable it with one click in Task Manager > Startup apps. but a scheduled task won't appear there
+    - admin can still disable the task though
+2. keep the tray icon so I know it's running. but drop the right click menu options. how I can open the gui is likely to search for the app in start, and open it there. I assume that would open the main gui.
+3. how to solve killing the browser extension: the tracker already beeps when the extension goes quiet. Upgrade that to "a browser is in front but the extension isn't reporting → treat it as tampering," then kill the browser and send a push. That one rule also covers incognito, Firefox and portable browsers.
+    - browsers are the only apps we're allowed to kill. it's too risky to kill more
+    - if possible: Ask the app to close first, then force-kill it after a few seconds.
+4. I guess we have to assume I'll never push an update that purposly bricks the app or makes it do nothing. I can't give my friend my admin password either. what we could do is have updates apply to the program after x hours, however I think that'll complicate developement too much because deployments will need to be separate folders and then I'll have copies of this everywhere and won't know where my actual program is. let's just see how it goes without a update delay
+5. if we're only killing browsers and not other apps how does it block other apps? let's go simple and make a full screen popup that reopens if closed every 10 seconds. oh, this will need to happen on all monitors which means we'll need to check how many monitors I have.
+    - but doing a full screen popup then makes that popup the focus. this should be fine, the user will have to do something about the popup and then they'd resume the blocked app so teh popup will appear again. the blocked app not being in focus for a few seconds shouldn't matter.
+    - video games are kind of an issue. I won't be able to cause a popup to appear in front of some games, however, the popup should appear on all monitors so it'll be at least a little annoying. to make this issue more annoying, add a flashing light to the popup, then it'll be much more annoying since the popup keeps reappearing.
+    - a video game on my other monitor while vs code is in focus isn't an issue. the user would have to go back to teh game at some point which will trigger the popup.
+6. I can always just edit the code files to get around this, however I expect that won't be an issue so let's leave it for now
+7. in work mode: powershell, command line, git bash, settings are allowed. task manager isn't really possible to block without giving the app admin permission which i don't want to do.
+8. a kill during work mode will cause work mode to start on startup. since I assume the scheduler restarts the app, it'll resume work mode
+9. question: While the tracker is down, the extension blocks nothing, because it ignores errors. Should it fail closed: remember that work mode was on and block everything until the tracker answers again? Without that, a kill gives you about a minute of free browsing.
+    - answer: a minute of unblocked stuff doesn't matter so this isn't an issue.
+
+10. an issue appears because I need to add spcific youtube videos and youtube channels on the allow list but block everything else on youtube. the browser extension only report domain changes right now, so we need to update the extension to report addresses. however, channels and videos don't have specific parts of the url, so it's pretty hard to tell if the user is looking a blocked vs allowed channel. youtube playlists are easy though.
+    - we should allowlist both specific videos, entire channels, and linkedin learning but not linkedin the social media
+    - let's forget allow listing youtube channels since it's hard. I'll allow list specific videos, and playlists instead. also linkedin learning is an example of an allow list while regular linkedin is blocked.
+
+11. Only allow adding to the allowlist while work mode is off. Otherwise "Allow" becomes the escape hatch
+12. Reboot is the real escape. If work mode doesn't survive a restart, the 5 clicks don't matter, since rebooting takes a minute. Work mode should be saved to disk and resume on boot.
+13. friction change: 5 clicks takes about 2 seconds. A delay works better, let's make the confirm button only unlock after 60 seconds. Also, a push to your own phone is a log entry rather than a deterrent. Sending it to your friend would actually change behavior. so let's also not send a push to my phone since it's really just a log and I'll know what I'm doing - I don't need a notice. regarding a friend, I'll need a new feature to set my work goal for the day, like 3 hours by the end of the day, then some hours the next day... and if I fail to meet the goals in 2 days in a 7 day period it notifies my friend. that means if I slack 2 days a week, I'll be punished for it. this needs some ui consideration, I need to 1) see the last month of work logs simply summarized to show the date, if I met my work goals, if I failed my work goals, or if I never set a work goal for that day. this can be a scrollable table where each day is 1 row. 2) the 2 days in 7 days rule right now has a vunerability where I can just not set work time goals for a day. this should not count as a failed day. however - I only get 1 per 7 days. so that means the worst I can do is fail my work goal 1 day, and not set a work goal 1 day - anything else in that 7 day period will notify my friend. 3) I'll need to set up email code for my friend as they don't have the notification app that I use for personal apps (and the notification app costs $5). 
+    - work mode for a day depends on midnight, so tracking for monday ends at 11:59 pm monday and a rollover will start counting for tuesday. this means I have to hit my work goes my midnight. normal monitoring data likely does this as well, if it doesn't then it should.
+    - work mode work goals have an issue then where I can set a 1 minute work goal at 11 pm. so we need some rules. 1) the min work goal is 1 hour. 2) it must be set by 3 pm 3) I'm allowed to set the next days work goal too, but only the next days. the next day can be set up until midnight, then it becomes the current days work goal.
+    - the 7 days I was refering to is a rolling window, not a calender week. 
+    - the friend gets a message per offense. so they can get multiple a week
+    - 2 days where I don't set a goal are also a failure.
+    - days when the pc is turned off... i guess that's a failed day, this'll basically never happen.
+    - I do have a laptop but I don't use it much. I'll very likely install this software on it too and then link the two or something.
+    - we'll use email to message my friend
+14. inactivity checks. GetLastInputInfo shows keystrokes, mouse clicks, mouse moves - that's what I want. the reason we want to check this as step 2 of our inactivity check is if the user is editing a word doc for example and not switching apps for step 1 to notice. this is also only for work mode, so there's no need to check game controllers since they're never used for any work.
+15. face detection: really we just need human detection and not face detection but whatever works. we'll use open cv's yunet. as for face dection missing me... that's tricky. I suppose let's have it check over 10 frames over 10 seconds or until it gets a "yes". if after the 10 seconds it's all "no" then we confirmed the human is gone. if the human is gone then all 10 of those frames should be exactly the same thing unless the human is walking in the background which is very unlikely. if the frame is black then the lens is on, this should never happen and should be a warning and have a popup happen. we cannot enter work mode with the lens covered. this lens check also should happen at startup, it should also have this popup  if no camera is detected and make work mode impossible to start since the camera is required for work mode.
+16. there's no need to ever save a camera image.
+17. camera lens covered and unplugged: the camera is only used in step 3 of the invactivity check, and when work mode starts. when work mode starts it needs to check that 1) it's plugged in and the code can reach it, 2) the lens cover isn't on which really means check if the image is totally black. either case failing means work mode can't start.
+    - if it's unplugged during work mode (maybe the code detects it was just unplugged or the code fails to reach it at step 3 of the inactivity check), we have a 5 minute countdown timer asking the user to fix the camera and it checks every 30 seconds if the camera is fixed. after 5 minutes it exits work mode. 
+    - if the lens cover is on during work mode, we do the same thing. ask the user to fix it, check every 30 seconds for 5 minutes, then exit work mode if it's not fixed.
+    - in both cases if work mode is exited as a result of this camera problem then we need to make sure we subtract that time from work mode. this likely means the human left the computer so it is inactivity.
+18. for inactivity, if you think it's easy then subtract the actual suspected idle time instead of the fixed 3 or 4 minutes that I said.
+19. for making the list of allowed websites/apps while in work mode, let's make a fake work mode to start with where it doesn't actually block anything new, it just saves every unique app and website visited while in work mode in a list, then I'll go through a remove everything I want blocked - the end result will be a list of everything allowed which will include random auth pages and obscure stuff that I actually need access to. then we can change it to actually block things. inactvity checks and camera checks should run as normal. 
+20. my camera could be busy with a teams/zoom/slack call, I just won't be in work mode during that as I dont' have a solution to that issue. I'm never on video calls anyway.
+21. the work mode allow list is a separate doc in the same folder as the blocked list. it's called "activity_tracker_work_mode_allow_list.json"
+22. nothing on my block list will every be on my work mode allow list, the block list has priority if that ever happens.
+23. crash loop handing. if it dies 4 times in 10 minutes while in work mode then we have a bug that's crashing it and it should not restart in work mode on the next restart.
+24. microsoft store apps slip though. I guess I'll just allow them and see what's allowed and what's blocked. I don't think I use anything from the store but who knows what was originally from there. the issue is store items are under windows/system32 which I need to allow
+25. work mode will read the allow list once at start and ignore any changes to it during work mode.
+26. since I'll likely port this code to my laptop, we can deal with folder issues later, my laptop will not run this from a onedrive folder, otherwise it might overwrite data or something since onedrive syncs.
+
+clarifications
+- a kill resumes work mode
+- for blocked apps: do a full screen overlay with some part of it flashing, and it reappears every 10 or so seconds
+- the day ends at midnight. so a session from 11pm to 1am is 1 hour on the first day and 1 hour on the second day.
+- can a work goal be changed? I wrote that you can add a work time goal up until like 3 pm or something and you can add tomorrows work time goal. you cannot edit todays work time goal, but you can edit the next days work time goal. this should help prevent me from accidently setting 12 hours of work instead of 2 hours of work.
+- for the rule of 2 bad days in a rolling window of 7 days: each new bad day sends one message if we reach a trigger point which is 2 days I did not meet my work time goal, or 2 days I did not set a work time goal, or 1 of each. and an additional message each additional day of missing my work goal or not setting a work goal. so send a message on 2 failures, another on 3 failures... in a 7 day window where a failure is not setting work or not working long enough. the pc being turned off for a full day is a day where no goal was set.
+- my friends email address, and the subject line of the email will live in the secrets folder. we'll send 1 email, I'll instruct him to whitelist the sending email address so it doesn't go to his spam.
+- **changed 2026-12-02:** email is replaced by a Discord bot DM (the bot in our server; token + friend's user id in `activity_tracker_discord_info_SECRETS.txt`). Hard limit of one friend message per day, and no queue: a failed send is dropped, not retried. The tray icon has no right-click menu (no Open/Quit) at all. Secrets live in `../../Secrets` relative to the repo and every file there ends in `_SECRETS`; the repo is out of OneDrive.
+- the camera checks are at work mode startup, not on app startup or when my pc wakes up.
+
+
+### order of things
+whatever you want BUT we're not doing part 1 yet, this will very likely require several updates to get it right and I do not want the app to be locked down and make it way harder to update. you can code the skeleton of part 1 but don't actually lock the app down yet.
+
+how I turn it off for updates: I'll need to disable the scheduled task as admin then end it in task manager.
+
+### vunerabilities
+- I can still edit the code files
+- I can push a breaking update which has no delay
+- it doesn't kill apps, just has an annoying popup every 10 seconds.
+- I can end the app in ending the scheduled task as admin then ending the process in task manager
+- task manager is unblocked in work mode, I can make the popup thing happen with it though, but it's how I recover if something breaks, but the popups only appear every 10 seconds so I'd have enough time between them to close it in task manager
+- microsoft store apps slip though. I guess I'll just allow them and see what's allowed and what's blocked. I don't think I use anything from the store but who knows what was originally from there. the issue is store items are under windows/system32 which I need to allow
+- unknown browsers aren't affected by these rule, however I won't use unknown browsers
+
+=======================================================================================
+
 # new V1 design. older notes are not priority anymore
 
 1) monitoring_system/  
@@ -8,7 +156,7 @@
 
 2) remove phone and raspberry pi server parts from production. don't delete them but just make them not run
 
-2) goal system
+3) goal system
 
 
 

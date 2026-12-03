@@ -4,13 +4,13 @@ import winsound
 from datetime import datetime, date, timedelta
 
 from Tracker import (
-    get_active_window,
+    get_foreground_info,
     is_browser,
     is_new_tab_url,
     NEW_TAB_LABEL,
     acquire_single_instance_lock,
 )
-from Server import start_server, get_latest_url
+from Server import start_server, get_latest_url, pop_blocked_hit, set_control, set_url_policy
 from Storage import (
     ensure_summary_dir,
     ensure_daily_csv,
@@ -21,6 +21,7 @@ from Storage import (
     check_and_summarize_old_dailies,
 )
 from Config import (
+    GOAL_CHECK_SECONDS,
     POLL_INTERVAL,
     SERVER_HOST,
     NO_EXTENSION_ALERT_THRESHOLD,
@@ -28,16 +29,39 @@ from Config import (
     SUMMARY_IGNORED_APPS,
 )
 from Api_Sync import ApiSync
+from Browser_Guard import BrowserGuard
 from Push_Notifier import BlockedContentNotifier
+from Tracker_UI import TrackerUI
+from Work_Goals import GoalChecker
+from Work_Mode import WorkMode
 
 '''
 main entry point/orchestrator. It runs the polling loop: checks the active window every 3s, detects app/browser switches,
 writes activity rows to the daily CSV, handles midnight rollover, and starts the local server.
 
+Every poll it also enforces blocking (police()): the full-screen block overlay over a blocked app (the blocked-content
+list always; work mode's allow list while work mode enforces it), work mode learning, the browser tamper check
+(Browser_Guard.py), and work mode's timer/inactivity tick (Work_Mode.py). Its windows live on their own Tk thread
+(Tracker_UI.py). Work goal results (and the friend's Discord alert, at most one a day) are checked at start, at
+midnight, and every GOAL_CHECK_SECONDS (Work_Goals.GoalChecker, on a background thread).
+
 Every time a session ends (focus change, suspend, midnight, lock, quit) the finished duration is
 also pushed to the Pi API via Api_Sync (offline-queued if the Pi is unreachable). The CSVs remain
 the local raw log; the server's activity_daily table is the canonical shared copy.
 '''
+
+BLOCKED_APP_TEXT = ("Blocked content", "This app is on your blocked list.")
+WORK_MODE_BLOCK_DETAIL = ("Work mode only allows apps on your allow list. If you need this one for work, add it to "
+                          "the allow list while work mode is off.")
+
+_work_mode = None  # the running WorkMode, for save_before_exit()
+
+
+def save_before_exit():
+    """Called on Ctrl+C in a terminal run, so a running work mode session is credited up to now rather
+    than up to its last periodic save. (The tray has no Quit; killing it relies on the periodic save.)"""
+    if _work_mode is not None:
+        _work_mode.checkpoint(datetime.now())
 
 
 def _end_session(daily_csv, now, app_label=""):
@@ -46,6 +70,7 @@ def _end_session(daily_csv, now, app_label=""):
 
 
 def main():
+    global _work_mode
     lock = acquire_single_instance_lock()
     if lock is None:
         print("Another tracker instance is already running; exiting.")
@@ -57,8 +82,20 @@ def main():
     current_date = date.today()
     daily_csv = ensure_daily_csv(current_date)
 
+    ui = TrackerUI()
+    ui.start()
+    work = _work_mode = WorkMode(ui)
+    set_url_policy(work.url_block_reason)
+    set_control(work)
+
     server, port = start_server()
     print(f"Tracking started. Extension server on {SERVER_HOST}:{port}")
+
+    work.startup(datetime.now())  # resumes a work mode session the last run left on
+    goal_checker = GoalChecker()
+    goal_checker.run()
+    last_goal_check = time.monotonic()
+    guard = BrowserGuard()
 
     current_app = None
     current_url = ""
@@ -67,6 +104,25 @@ def main():
     session_start = None
     sync = ApiSync()
     blocked = BlockedContentNotifier()
+
+    def police(info, now):
+        """Every poll, before any tracking: block overlay, work mode learning, tamper check, work mode tick."""
+        own = work.is_own_window(info)
+        text = None
+        if info is not None and not own:
+            if not is_browser(info.process_name) and blocked.is_blocked_app(info.process_name):
+                text = BLOCKED_APP_TEXT
+            elif work.app_block_reason(info):
+                text = (f"Not allowed in work mode: {info.process_name}", WORK_MODE_BLOCK_DETAIL)
+            else:
+                work.observe_app(info)
+        if text:
+            ui.call(ui.show_block_overlay, *text)
+        elif info is not None and not own:
+            ui.call(ui.hide_block_overlay)  # moved on to an allowed app
+        guard.check(info)
+        url = get_latest_url(info.process_name) if info is not None and is_browser(info.process_name) else None
+        work.tick(now, (info.hwnd if info else None, url))
 
     def sync_session_end(end_time):
         """Push the just-finished session's duration to the Pi API. Mirrors the
@@ -100,13 +156,15 @@ def main():
             # runs before the midnight check so a sleep across midnight closes
             # out into the correct (old) day's CSV.
             if (now - last_poll_time).total_seconds() > SUSPEND_GAP_SECONDS:
+                end_time = last_poll_time + timedelta(seconds=POLL_INTERVAL)
                 if current_app is not None:
-                    end_time = last_poll_time + timedelta(seconds=POLL_INTERVAL)
                     sync_session_end(end_time)
                     _end_session(daily_csv, end_time)
                     current_app = None
                     current_url = ""
                     session_start = None
+                work.on_suspend_gap(end_time, now)
+                guard.on_resume()
             last_poll_time = now
 
             # ── midnight rollover ──
@@ -123,9 +181,23 @@ def main():
                 current_app = None
                 current_url = ""
                 session_start = None
+                work.checkpoint(now)  # yesterday's work mode time is final on disk before it's judged
+                goal_checker.run()
+                last_goal_check = time.monotonic()
+            elif time.monotonic() - last_goal_check >= GOAL_CHECK_SECONDS:
+                goal_checker.run()  # catches a finished day the midnight run didn't get to judge
+                last_goal_check = time.monotonic()
+
+            # ── blocked site the extension already redirected away from ──
+            # (usually gone before this poll could see it, so notify from the server's record)
+            blocked_hit = pop_blocked_hit()
+            if blocked_hit:
+                blocked.check("", blocked_hit)
 
             # ── poll active window ──
-            process_name, _ = get_active_window()
+            info = get_foreground_info()
+            police(info, now)
+            process_name = info.process_name if info else None
 
             if not process_name:
                 blocked.check("", "")
@@ -201,6 +273,7 @@ def main():
             end_time = datetime.now()
             sync_session_end(end_time)
             _end_session(daily_csv, end_time)
+        save_before_exit()
         print("\nTracking stopped.")
     finally:
         server.shutdown()

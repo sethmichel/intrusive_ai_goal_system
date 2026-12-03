@@ -17,10 +17,12 @@ if you want it always visible.
 
 - **Left-click** the icon to open the GUI. If the GUI is already open, it's
   brought to the front instead of opening a second window.
-- **Right-click** for **Open** / **Quit**. Quit asks first, since it stops monitoring.
+- There's **no right-click menu and no Quit**. To stop it (e.g. to restart after a code
+  change), end **ActivityTracker.exe** in Task Manager. A running work mode session
+  resumes at the next start, credited up to its last save (every 15 seconds).
 - **Closing the GUI window** only closes the GUI. Monitoring keeps running.
 - **Start menu / Windows search "Activity Tracker"** opens the GUI, and also
-  starts monitoring + the tray first if you'd quit it.
+  starts monitoring + the tray first if it isn't running.
 - Running `launcher.py` again while it's already running just opens the GUI.
 
 The browser extension for website tracking is separate. See
@@ -31,10 +33,11 @@ The browser extension for website tracking is separate. See
 ```powershell
 .\install_startup.ps1               # install
 .\install_startup.ps1 -Uninstall    # remove
+.\install_startup.ps1 -DryRun       # print what it would do
 ```
 
-Creates two `Activity Tracker.lnk` shortcuts, both running `pythonw launcher.py`
-(no console window):
+Creates two `Activity Tracker.lnk` shortcuts, both running `ActivityTracker.exe`
+if it's been built (below), otherwise `pythonw launcher.py` (no console window either way):
 - **shell:startup**: starts monitoring + the tray at every login.
 - **Start menu**: runs with `--open`, so it's searchable and works as "open the app".
 
@@ -43,10 +46,33 @@ script refuses to install if that Python is missing the tray dependencies. It
 isn't a real installed program: there's no entry in Settings > Apps, and moving
 the repo folder breaks the shortcuts until you rerun the script.
 
+`-Lockdown` (admin PowerShell, **not used yet**; see `../WORK_MODE.md`) replaces the
+startup shortcut with a scheduled task that runs `--watchdog` as you, not elevated, at logon
+and every minute. `--watchdog` starts the tray if it isn't running and otherwise exits
+silently. Disabling the task needs admin.
+
+## ActivityTracker.exe (clear name in Task Manager)
+
+```powershell
+python build_exe.py
+.\install_startup.ps1   # point the shortcuts at the exe
+```
+
+PyInstaller one-folder build in `dist/ActivityTracker/` (gitignored, ~175 MB, mostly
+OpenCV). Task Manager, Startup and Details then show **Activity Tracker /
+ActivityTracker.exe** instead of pythonw / Python. The GUI runs as `ActivityTracker.exe --gui`.
+
+The exe is a thin launcher (`exe_entry.py`). It carries Python and the libraries but runs
+the repo's `.py` files, so **code changes only need a restart, never a rebuild**. Rebuild
+after adding an import of a library or standard-library module the exe doesn't have.
+`build_exe.py` scans the source for imports and self-tests the exe at the end. End
+ActivityTracker.exe in Task Manager before rebuilding, since a running exe can't be overwritten.
+
 ## crashes
 
 If the tracker or the tray crashes, a popup says so and the app exits when you
-click OK. Nothing restarts it until your next login. Tracebacks go to
+click OK. Nothing restarts it until your next login (with the lockdown task: within
+a minute). Tracebacks go to
 `activity_tracker.log` at the repo root, the one log file for the tray, tracker,
 and GUI (see `monitoring_system/App_Log.py`). Under pythonw all printed output
 goes there too; from a terminal, prints stay on screen but logged errors and
@@ -58,9 +84,11 @@ monitoring keeps going in the tray.
 
 ## dev notes
 
-- pystray runs tray menu actions inside the tray window's message handler, and a
-  dialog opened from there never gets mouse clicks. That's why Quit asks from its
-  own thread. Anything new in the menu that shows a dialog needs the same treatment.
+- The tray's menu is pystray's "invisible menu with a default entry": one hidden
+  Open item, so left-click opens the GUI and right-click shows nothing. If a menu
+  ever comes back: pystray runs menu actions inside the tray window's message
+  handler, and a dialog opened from there never gets mouse clicks, so any item that
+  shows a dialog has to do it from its own thread.
 
 - `RUN_ME.py` (repo root) runs the tracker in a terminal for testing. The
   tracker holds a single-instance lock, so if the tray is already running it

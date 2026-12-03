@@ -1,60 +1,204 @@
 import json
+import os
 import threading
+import time
+import traceback
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-from Config import POLL_INTERVAL, SERVER_HOST, SERVER_PORT
+from App_Log import log
+from Blocked_Content import load_blocked_items, is_blocked_name
+from Config import POLL_INTERVAL, SERVER_HOST, SERVER_PORT, BLOCKED_CONTENT_PATH
+from Storage import extract_website
 
 
 '''
-this is the HTTP server the browser extension posts to. It starts a background HTTPServer and exposes get_latest_url()
-so Computer_Tracker.py can read whatever URL the extension last POSTed (used to figure out which site is active in
-the browser).
+the tracker's localhost HTTP server (127.0.0.1 only). Two clients:
+
+1. The browser extension: POST / with {url, browser, kind, incognito_allowed}. kind is "nav" (tab switch,
+   navigation, window focus) or "heartbeat" (every 30s, so a silent extension can be noticed -- see
+   Browser_Guard.py). Each POST is answered with {"blocked": bool, "reason": "blocked" | "work_mode" | ""}:
+   "blocked" if the website is in the blocked-content file, "work_mode" if work mode doesn't allow the URL
+   (the policy set with set_url_policy). The extension then sends the tab to its own blocked page, so neither
+   list ever ships inside the extension. Reports are kept per browser (get_latest_url(), last_report_age()),
+   and a blocked hit is remembered until the tracker loop collects it with pop_blocked_hit() -- the redirect
+   usually happens before the next poll, so otherwise the phone notification would never fire.
+
+2. The GUI (gui/app.py), for work mode: GET /work_mode/status, POST /work_mode/start, POST /work_mode/stop
+   (stop only opens the friction window). These need the X-Activity-Tracker header: a custom header makes a
+   web page's fetch() need a CORS preflight, which this server never answers, so websites can't call them.
 '''
 
+CONTROL_HEADER = "X-Activity-Tracker"
+CONTROL_HEADER_VALUE = "gui"
+GUI_PID_HEADER = "X-Activity-Tracker-Pid"
 
-_latest_url = None
-_latest_browser = None
+_reports = {}  # browser process name -> {"url", "time" (monotonic), "incognito_allowed"}
+_blocked_hit = None  # website of the last blocked POST, until pop_blocked_hit() takes it
 _lock = threading.Lock()
 
+_url_policy = None  # fn(url, kind) -> "work_mode" | None, set by the tracker (Work_Mode.url_block_reason)
+_control = None  # the WorkMode object behind /work_mode/*
 
-class _ExtensionHandler(BaseHTTPRequestHandler):
-    """Receives URL POSTs from the browser extension."""
+_blocked_sites = set()
+_blocked_mtime = None
+_blocked_lock = threading.Lock()
+
+
+def set_url_policy(policy):
+    global _url_policy
+    _url_policy = policy
+
+
+def set_control(control):
+    global _control
+    _control = control
+
+
+def _is_blocked_site(website):
+    """Whether website is in the blocked-content file (reloaded whenever the file changes)."""
+    global _blocked_sites, _blocked_mtime
+    if not website:
+        return False
+    with _blocked_lock:
+        try:
+            mtime = os.path.getmtime(BLOCKED_CONTENT_PATH)
+        except OSError:
+            _blocked_sites, _blocked_mtime = set(), None
+            return False
+        if mtime != _blocked_mtime:
+            _blocked_mtime = mtime
+            _blocked_sites = {name.lower() for name in load_blocked_items()}
+        return is_blocked_name(website, _blocked_sites)
+
+
+def _block_reason(url, kind):
+    website = extract_website(url)
+    if _is_blocked_site(website):
+        return "blocked"  # the blocked list always wins over the work mode allow list
+    if _url_policy is not None:
+        try:
+            return _url_policy(url, kind)
+        except Exception:
+            log(f"URL policy failed:\n{traceback.format_exc()}")
+    return None
+
+
+class _Handler(BaseHTTPRequestHandler):
+
+    def _send_json(self, status, body):
+        response = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        return self.rfile.read(length) if length > 0 else b""
 
     def do_POST(self):
-        global _latest_url, _latest_browser
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length)
+        path = self.path.split("?", 1)[0]
+        body = self._read_body()
+        if path == "/":
+            self._extension_report(body)
+        elif path in ("/work_mode/start", "/work_mode/stop"):
+            self._control_request(path)
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/work_mode/status":
+            self._control_request(path)
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    def _extension_report(self, body):
+        global _blocked_hit
+        reason = None
         try:
             data = json.loads(body)
-            url = data.get("url", "")
-            browser = data.get("browser", "")
+            url = data.get("url", "") or ""
+            browser = data.get("browser", "") or ""
+            kind = data.get("kind", "nav")
+            incognito_allowed = data.get("incognito_allowed")
             if url:
+                reason = _block_reason(url, kind)
+            if browser:
                 with _lock:
-                    _latest_url = url
-                    _latest_browser = browser
-        except (json.JSONDecodeError, AttributeError, UnicodeDecodeError):
+                    report = _reports.setdefault(browser, {"url": None, "incognito_allowed": None})
+                    report["time"] = time.monotonic()
+                    if url:
+                        report["url"] = url
+                    if isinstance(incognito_allowed, bool):
+                        report["incognito_allowed"] = incognito_allowed
+                    if reason == "blocked":
+                        _blocked_hit = extract_website(url)
+        except (json.JSONDecodeError, AttributeError, UnicodeDecodeError, TypeError):
             pass
-        self.send_response(200)
-        self.end_headers()
+        self._send_json(200, {"blocked": reason is not None, "reason": reason or ""})
+
+    def _control_request(self, path):
+        if self.headers.get(CONTROL_HEADER) != CONTROL_HEADER_VALUE or _control is None:
+            self._send_json(403, {"error": "forbidden"})
+            return
+        try:
+            pid = int(self.headers.get(GUI_PID_HEADER, "0"))
+        except ValueError:
+            pid = 0
+        if pid > 0:
+            _control.register_gui_pid(pid)
+        try:
+            body = {"ok": True, "message": ""}
+            if path == "/work_mode/start":
+                body["ok"], body["message"] = _control.request_start()
+            elif path == "/work_mode/stop":
+                body["ok"], body["message"] = _control.request_stop()
+            body.update(_control.status())
+            self._send_json(200, body)
+        except Exception as e:
+            log(f"work mode request {path} failed:\n{traceback.format_exc()}")
+            self._send_json(500, {"ok": False, "message": f"{type(e).__name__}: {e}"})
 
     def log_message(self, format, *args):
         pass
 
 
 def get_latest_url(process_name):
-    """Return the most recently POSTed URL, but only if it was reported by
-    process_name (the browser currently in the foreground). This avoids
-    misattributing a stale URL from a different browser during the brief
-    window between an OS-level focus switch and that browser's extension
-    posting its own update."""
+    """The URL most recently reported by process_name's extension (the browser in the foreground), or
+    None if that browser's extension hasn't reported anything since the tracker started. Kept per
+    browser, so another browser's report (or heartbeat) is never attributed to this one."""
     with _lock:
-        if _latest_browser != process_name:
-            return None
-        return _latest_url
+        report = _reports.get(process_name)
+        return report["url"] if report else None
+
+
+def last_report_age(process_name):
+    """Seconds since process_name's extension last reported anything (heartbeats included), or None."""
+    with _lock:
+        report = _reports.get(process_name)
+        return time.monotonic() - report["time"] if report else None
+
+
+def extension_incognito_allowed(process_name):
+    """True/False as that browser's extension last said, or None if it never said (older extension)."""
+    with _lock:
+        report = _reports.get(process_name)
+        return report["incognito_allowed"] if report else None
+
+
+def pop_blocked_hit():
+    """The website of the most recent blocked POST since the last call, or None. The extension redirects
+    away from blocked sites almost instantly, so the tracker loop uses this to still notice the visit."""
+    global _blocked_hit
+    with _lock:
+        hit, _blocked_hit = _blocked_hit, None
+        return hit
 
 
 def start_server(port=SERVER_PORT):
-    server = HTTPServer((SERVER_HOST, port), _ExtensionHandler)
+    server = HTTPServer((SERVER_HOST, port), _Handler)
     # poll_interval only sets how often the idle loop wakes to check for shutdown() -- requests are
     # still handled the instant they arrive. The 0.5s default meant 2 wakeups/sec forever; this
     # matches the tracker's own cadence (shutdown() on Ctrl+C in RUN_ME.py can take up to that long).

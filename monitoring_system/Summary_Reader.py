@@ -15,9 +15,10 @@ reading every month file the range touches (e.g. Jan 8 looking back 14 days also
 last December's file). Only already-summarized days are shown -- today's live daily log
 isn't summarized until the day ends, so it never appears here.
 App and website names are relabeled here using data/Categorizing_Items.json (e.g.
-"risk of rain 2.exe" shows as "Risk of Rain 2" of kind "Game", "instagram.com" as "Instagram" of
+"example game.exe" shows as "Example Game" of kind "Game", "example.com" as "Example" of
 kind "Social Media"); the summary files themselves keep the raw names. The blocked category isn't
 in that file -- it comes from the blocked-content file outside the repo (see Blocked_Content.py).
+The GUI's category dropdown writes to Categorizing_Items.json through Item_Categories.py.
 '''
 
 DAY_ABBREVIATIONS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -88,7 +89,7 @@ def _load_categories():
 
 def load_categorized_items():
     """Read Categorizing_Items.json + the blocked-content file into
-    {"risk of rain 2.exe": ("Game", "Risk of Rain 2"), "instagram.com": ("Social Media", "Instagram"), ...}. Keys can be process names or websites.
+    {"example game.exe": ("Game", "Example Game"), "example.com": ("Social Media", "Example"), ...}. Keys can be process names or websites.
     Top-level keys are categories; "Games" becomes the kind "Game". Returns {} if the files
     are missing or malformed so the GUI falls back to raw names."""
     lookup = {}
@@ -109,9 +110,12 @@ def load_categorized_items():
 def load_summary(start, end):
     """Total every summarized app/website between start and end (inclusive).
     Returns (entries, days_with_data) where entries is
-    [{"name": str, "kind": "App" | "Website" | <category>, "seconds": int}, ...] sorted longest first."""
+    [{"name": str, "kind": "App" | "Website" | <category>, "seconds": int, "raw_names": [str, ...]}, ...]
+    sorted longest first. raw_names are the process names / websites as the summary files have them
+    (several can share one display name), for writing back to Categorizing_Items.json."""
     categorized = load_categorized_items()
     totals = {}
+    raw_names = {}
     days_with_data = set()
 
     for month in _months_in_range(start, end):
@@ -138,10 +142,11 @@ def load_summary(start, end):
                 else:
                     key = categorized.get(app.lower(), ("App", app))
                 totals[key] = totals.get(key, 0) + seconds
+                raw_names.setdefault(key, set()).add(website or app)
                 days_with_data.add(row_date)
 
     entries = [
-        {"name": name, "kind": kind, "seconds": seconds}
+        {"name": name, "kind": kind, "seconds": seconds, "raw_names": sorted(raw_names[(kind, name)])}
         for (kind, name), seconds in totals.items()
     ]
     entries.sort(key=lambda e: e["seconds"], reverse=True)

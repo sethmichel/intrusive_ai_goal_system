@@ -1,2 +1,6 @@
 pystray>=0.19
 Pillow>=10.0
+# work mode camera check (monitoring_system/Camera.py); brings numpy
+opencv-python>=4.8
+# only for build_exe.py (ActivityTracker.exe)
+pyinstaller>=6.0

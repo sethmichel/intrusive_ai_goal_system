@@ -35,17 +35,22 @@ The extension asks for permission to read local file (`file://`) tabs, e.g. PDFs
 - Some browsers show a separate "Allow access to file URLs" toggle on the extension's card in the extensions page.
 - **This toggle wasn't present/needed in Brave** — file tabs tracked fine without it. Whether you see this option (and need to enable it) seems to vary by browser/version, so just check your extension's card after loading it: if you see the toggle, turn it on; if you don't, you likely don't need to do anything.
 
-## 4. allow private window monitoring
+## 4. Allow private window monitoring (required)
 - Same location as when you allowed file:// URLs. Click extensions, go to "manage extension" for this extension
-- Turn on "Allow in Private" or whatever it's called in your browser
+- Turn on "Allow in Incognito" / "Allow in InPrivate" / "Allow in Private" (the name depends on the browser)
+- Without it, private windows aren't tracked or blocked. The extension tells the tracker whether it's on, and with lockdown enabled (see `WORK_MODE.md`) a browser without it gets closed.
 
 ## 5. Verify it's working
 
-1. Start the tracker: `python Computer_Tracker.py`
+1. Start the tracker: `python Computer_Tracker.py` (or have the tray app running)
 2. Switch to the browser you just loaded the extension into and browse a couple of sites.
-3. Open `data/daily-<today's date>.csv` and confirm rows are appearing with the site's URL in the third column.
+3. Open `data/daily_activity_logs/Daily_Activity_Logs-<today's date>.csv` and confirm rows are appearing with the site's URL in the third column.
 
 If you never see a URL show up and instead hear a repeated beep after ~30 seconds, the extension isn't posting — double check it's enabled on the extensions page and that you loaded the correct per-browser folder.
+
+## Updating
+
+After any change in `extension/src/` (including pulling an update), rerun `build_extension.py` and click the reload icon on the extension's card in every browser. The 1.5 version needs the new `alarms` permission (for its 30-second heartbeat). Unpacked extensions accept it on reload.
 
 ## Notes
 

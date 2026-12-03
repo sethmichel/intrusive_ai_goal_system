@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Blocked</title>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex; align-items: center; justify-content: center;
+      background: #111; color: #eee;
+      font-family: "Segoe UI", system-ui, sans-serif;
+    }
+    main { max-width: 46rem; padding: 2rem; text-align: center; }
+    h1 { font-size: 3rem; font-weight: 600; margin: 0 0 .5rem; }
+    p { color: #999; margin: 0 0 .75rem; }
+    #url { color: #ccc; font-family: Consolas, monospace; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="title">Blocked content</h1>
+    <p id="detail">This site is on your blocked list.</p>
+    <p id="url"></p>
+  </main>
+  <script src="blocked.js"></script>
+</body>
+</html>
