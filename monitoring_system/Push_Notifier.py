@@ -15,7 +15,11 @@ from Config import (
 )
 
 '''
-sends a Pushover notification to the phone when the focused app/website is in the blocked-content
+all Pushover pushes to the phone. send_push_notification() / notify() send one; send_long_push() /
+notify_long() split text past Pushover's 1024-character limit into numbered parts (v1.6 violations and the
+friend's report, which are pushed word for word -- see Violations.py).
+
+It also sends a Pushover notification when the focused app/website is in the blocked-content
 file (BLOCKED_CONTENT_PATH, outside the repo -- see Blocked_Content.py). Notifies on entering a blocked item,
 then again every BLOCKED_REPEAT_SECONDS while it stays focused. Sends run on a daemon thread so
 a slow or offline network never stalls the polling loop. The notification text is also read from
@@ -33,6 +37,7 @@ Pushover priority (-2 to 2):
 '''
 
 PUSHOVER_URL = "https://api.pushover.net/1/messages.json"
+PUSHOVER_MAX_LENGTH = 1024  # Pushover cuts messages off here; send_long_push() splits instead
 
 
 def _load_credentials():
@@ -83,6 +88,34 @@ def _send_async(message, priority):
 def notify(message, priority=0):
     """Send a push in the background (never blocks, never raises). Silently skipped without credentials."""
     _send_async(message, priority)
+
+
+def split_text(text, limit):
+    """Pieces of at most `limit` characters, broken at line ends where possible."""
+    pieces = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut <= limit // 2:
+            cut = limit
+        pieces.append(text[:cut].rstrip())
+        text = text[cut:].lstrip("\n")
+    if text.strip():
+        pieces.append(text)
+    return pieces
+
+
+def send_long_push(message, priority=0):
+    """Like send_push_notification, but text over Pushover's 1024-character limit goes out as numbered
+    parts instead of being cut off. Blocks for the network; True only if every part went through."""
+    parts = split_text(message, PUSHOVER_MAX_LENGTH - 12)
+    if len(parts) > 1:
+        parts = [f"({i}/{len(parts)}) {part}" for i, part in enumerate(parts, 1)]
+    return all([send_push_notification(part, priority) for part in parts])
+
+
+def notify_long(message, priority=0):
+    """send_long_push in the background (never blocks, never raises)."""
+    threading.Thread(target=send_long_push, args=(message, priority), daemon=True).start()
 
 
 class BlockedContentNotifier:

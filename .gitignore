@@ -1,13 +1,16 @@
 client_config.json
-server/config.json
+deprecated/server/config.json
 
 # server runtime
-server/accountability.db
-server/accountability.db-wal
-server/accountability.db-shm
-server/venv/
+deprecated/server/accountability.db
+deprecated/server/accountability.db-wal
+deprecated/server/accountability.db-shm
+deprecated/server/venv/
 
-# runtime log (tray, tracker, GUI)
+# runtime logs (tray, tracker, GUI, event/shutdown logs) -- never commit any log
+*.log
+*.log.*
+logs/
 activity_tracker.log
 gui/gui.log
 computer_app/launcher.log
@@ -19,14 +22,23 @@ computer_app/dist/
 computer_app/build/
 
 # phone app
-phone_app/node_modules/
-phone_app/.expo/
+deprecated/phone_app/node_modules/
+deprecated/phone_app/.expo/
 
 # monitoring system
 monitoring_system/data
 
 # goal system
-goal_system/data
+deprecated/goal_system/data
+
+# misc
+design_docs/
+# design notes (public repo: keep design docs local)
+v1_design.md
+Notes-structuring_ideas.md
+V1_NOTES.md
+WORK_MODE.md
+IMG_2222.HEIC
 
 __pycache__/
-
+.claude/

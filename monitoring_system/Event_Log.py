@@ -1,0 +1,136 @@
+import subprocess
+import xml.etree.ElementTree as ET
+from collections import namedtuple
+from datetime import datetime, timezone
+
+'''
+reads Windows' event log (wevtutil, no admin needed for the System and Application logs) for Run_Guard.py:
+did the PC shut down / sign out / lose power, or keep running, after the tracker stopped?
+
+Times in and out are Unix epoch seconds (the log itself is in UTC). Every function raises EventLogError if
+the log can't be read.
+
+What's looked for (event id + provider, since ids alone collide between providers):
+  session ends  User32 1074 (shutdown/restart started), Kernel-Power 109 (shutdown transition),
+                Kernel-General 13 (OS shutting down), EventLog 6006 (clean shutdown), Winlogon 7002 (sign-out;
+                Fast Startup "shutdowns" on this PC log only this, then hibernate)
+  boots         Kernel-Boot 27 (every boot, Fast Startup included), Kernel-General 12, EventLog 6005,
+                EventLog 6008 (the last shutdown was unexpected), Kernel-Power 41 (rebooted without a clean shutdown)
+  sign-ins      Winlogon 7001 (a user signed in; the tracker starts at sign-in)
+  activity      any event at all in System or Application: proof the PC was on at that moment (both logs see
+                dozens of events an hour)
+  crashes       Application Error 1000 / Application Hang 1002 naming the tracker's process id
+'''
+
+NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+CREATE_NO_WINDOW = 0x08000000  # no console window flashing up under pythonw
+TIMEOUT_SECONDS = 30
+
+Event = namedtuple("Event", "time id provider data")  # time: epoch seconds
+
+SESSION_END = {
+    ("User32", 1074), ("Microsoft-Windows-Kernel-Power", 109), ("Microsoft-Windows-Kernel-General", 13),
+    ("EventLog", 6006), ("Microsoft-Windows-Winlogon", 7002),
+}
+BOOT = {
+    ("Microsoft-Windows-Kernel-Boot", 27), ("Microsoft-Windows-Kernel-General", 12), ("EventLog", 6005),
+    ("EventLog", 6008), ("Microsoft-Windows-Kernel-Power", 41),
+}
+LOGON = {("Microsoft-Windows-Winlogon", 7001)}
+CRASH = {("Application Error", 1000), ("Application Hang", 1002)}
+
+
+class EventLogError(Exception):
+    pass
+
+
+def _utc(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _epoch(system_time):
+    # e.g. "2026-12-03T10:12:42.1234567Z": 7 fraction digits, which fromisoformat (3.10) can't take
+    return datetime.strptime(system_time[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+
+
+def query(log_name, after, before, ids=None, count=None):
+    """Events in log_name with after <= time <= before (epoch seconds), oldest first."""
+    condition = f"TimeCreated[@SystemTime>='{_utc(after)}' and @SystemTime<='{_utc(before)}']"
+    if ids:
+        condition = "(" + " or ".join(f"EventID={i}" for i in sorted(ids)) + ") and " + condition
+    command = ["wevtutil", "qe", log_name, f"/q:*[System[{condition}]]", "/f:xml"]
+    if count:
+        command.append(f"/c:{count}")
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=TIMEOUT_SECONDS,
+                                creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise EventLogError(f"wevtutil didn't run: {type(e).__name__}") from None
+    if result.returncode != 0:
+        raise EventLogError(f"wevtutil failed ({result.returncode}): "
+                            f"{result.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    try:
+        root = ET.fromstring("<events>" + result.stdout.decode("utf-8", "replace") + "</events>")
+    except ET.ParseError as e:
+        raise EventLogError(f"unreadable wevtutil output: {e}") from None
+    events = []
+    for element in root:
+        system = element.find(NS + "System")
+        if system is None:
+            continue
+        try:
+            events.append(Event(
+                _epoch(system.find(NS + "TimeCreated").get("SystemTime")),
+                int(system.find(NS + "EventID").text),
+                system.find(NS + "Provider").get("Name"),
+                [d.text or "" for d in element.iter(NS + "Data")],
+            ))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    events.sort(key=lambda e: e.time)
+    return events
+
+
+def _first_of(kinds, after, before):
+    if after >= before:
+        return None
+    ids = {event_id for _, event_id in kinds}
+    for event in query("System", after, before, ids):
+        if (event.provider, event.id) in kinds:
+            return event.time
+    return None
+
+
+def first_session_end(after, before):
+    """Epoch of the first shutdown / sign-out event in [after, before], or None."""
+    return _first_of(SESSION_END, after, before)
+
+
+def first_boot(after, before):
+    """Epoch of the first boot event in [after, before], or None."""
+    return _first_of(BOOT, after, before)
+
+
+def first_logon(after, before):
+    """Epoch of the first sign-in in [after, before], or None."""
+    return _first_of(LOGON, after, before)
+
+
+def first_activity(after, before):
+    """Epoch of the first event of any kind in System or Application within [after, before], or None."""
+    if after >= before:
+        return None
+    times = [events[0].time for events in (query(log, after, before, count=1) for log in ("System", "Application"))
+             if events]
+    return min(times) if times else None
+
+
+def crashed(pid, after, before):
+    """Whether Windows logged a crash or hang of process `pid` in [after, before]."""
+    if after >= before:
+        return False
+    wanted = {hex(pid).lower(), str(pid)}
+    for event in query("Application", after, before, {event_id for _, event_id in CRASH}):
+        if (event.provider, event.id) in CRASH and any(d.strip().lower() in wanted for d in event.data):
+            return True
+    return False

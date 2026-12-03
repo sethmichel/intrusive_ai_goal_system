@@ -576,6 +576,11 @@ class WorkMode:
             total += max(0.0, (now - start).total_seconds())
         return total
 
+    def is_active(self):
+        """On, or starting (its camera check is running)."""
+        with self._lock:
+            return bool(self._state.get("active")) or self._starting
+
     def status(self):
         now = datetime.now()
         with self._lock:

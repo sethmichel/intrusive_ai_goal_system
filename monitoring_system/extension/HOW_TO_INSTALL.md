@@ -38,7 +38,7 @@ The extension asks for permission to read local file (`file://`) tabs, e.g. PDFs
 ## 4. Allow private window monitoring (required)
 - Same location as when you allowed file:// URLs. Click extensions, go to "manage extension" for this extension
 - Turn on "Allow in Incognito" / "Allow in InPrivate" / "Allow in Private" (the name depends on the browser)
-- Without it, private windows aren't tracked or blocked. The extension tells the tracker whether it's on, and with lockdown enabled (see `WORK_MODE.md`) a browser without it gets closed.
+- Without it, private windows aren't tracked or blocked. The extension tells the tracker whether it's on, and with lockdown enabled (see `design_docs/v1.5_how_work_mode_works.md` at the repo root) a browser without it gets closed.
 
 ## 5. Verify it's working
 

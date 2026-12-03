@@ -17,7 +17,7 @@ or standard-library module the exe doesn't have yet -- `--selftest` checks for t
     ActivityTracker.exe --selftest <out file>   imports everything, writes "ok" or the error to <out file>
 '''
 
-SOURCE_DIRS = ("monitoring_system", "goal_system", "gui", "computer_app")
+SOURCE_DIRS = ("monitoring_system", "gui", "computer_app")
 
 
 def find_repo():
@@ -35,9 +35,12 @@ def selftest(repo, out_path):
         import importlib
         for name in ("Config", "App_Log", "Tracker", "Storage", "Server", "Blocked_Content", "Push_Notifier",
                      "Summary_Reader", "Item_Categories", "Api_Sync", "Camera", "Work_Allow_List", "Work_Mode",
-                     "Work_Goals", "Discord_Notifier", "Tracker_UI", "Browser_Guard", "Computer_Tracker", "goals",
-                     "app", "launcher"):
+                     "Work_Goals", "Discord_Notifier", "Tracker_UI", "Browser_Guard", "Json_Files", "Violations",
+                     "Photos", "Claude_Vision", "Library", "Long_Term_Goals", "Update_Window", "Event_Log",
+                     "Run_Guard", "Gui_Launcher", "Accountability", "Computer_Tracker", "app", "launcher"):
             importlib.import_module(name)
+        import anthropic  # noqa: F401  (Claude_Vision imports it lazily)
+        import pillow_heif  # noqa: F401  (Photos imports it lazily)
         import tkinter
         root = tkinter.Tk()  # proves Tcl/Tk's data files made it into the build
         root.destroy()

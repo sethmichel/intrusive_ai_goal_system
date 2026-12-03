@@ -21,6 +21,8 @@ its own process and can be closed any time):
   - friction window: the only way to end work mode. Shows today's and this session's work mode time as of
     opening, and its "End work mode" button unlocks after WORK_MODE_STOP_DELAY_SECONDS.
   - paused window (nobody at the computer), camera-problem countdown, and plain message popups.
+  - popups with buttons (show_choice) and a file picker (ask_open_file), for the library photo request and
+    the "set your next subgoal" reminder (Accountability.py).
 
 Every other thread calls in through call(method, *args): it's queued and run on the Tk thread (Tk isn't
 thread-safe). Button callbacks passed in (e.g. on_confirm) run on the Tk thread.
@@ -92,6 +94,7 @@ class TrackerUI:
         self._paused_text = None
         self._camera = None
         self._camera_text = None
+        self._choices = {}  # key -> (window, text label) for show_choice()
 
     # ── threading ──
 
@@ -327,3 +330,42 @@ class TrackerUI:
         self._label(win, text)
         tk.Button(win, text="OK", padx=16, pady=4, command=win.destroy).pack(anchor="e", pady=(8, 0))
         self._show_centered(win)
+
+    # ── message with buttons (library photo requests, subgoal reminders) ──
+
+    def show_choice(self, key, title, text, actions):
+        """A popup with one button per (label, callback) in actions; every button closes it first. Only one
+        popup per key at a time: showing the same key again updates the open one's text."""
+        existing = self._choices.get(key)
+        if existing is not None and existing[0].winfo_exists():
+            existing[1].configure(text=text)
+            existing[0].lift()
+            return
+        win = self._popup(title, on_close=lambda: self._close_choice(key))
+        self._label(win, title, size=14, bold=True)
+        body = self._label(win, text)
+        buttons = tk.Frame(win, bg=WINDOW_BG)
+        buttons.pack(fill="x", pady=(8, 0))
+        for i, (label, callback) in enumerate(actions):
+            def run(cb=callback):
+                self._close_choice(key)
+                if cb is not None:
+                    cb()
+            tk.Button(buttons, text=label, padx=12, pady=4, command=run).pack(side="left" if i == 0 else "right",
+                                                                               padx=(0, 8) if i == 0 else (8, 0))
+        self._choices[key] = (win, body)
+        self._show_centered(win)
+
+    def _close_choice(self, key):
+        win, _ = self._choices.pop(key, (None, None))
+        self._destroy(win)
+
+    def close_choice(self, key):
+        self._close_choice(key)
+
+    def ask_open_file(self, title, filetypes, on_chosen):
+        """A file picker on the Tk thread; on_chosen(path) is called (on the Tk thread) if a file was picked."""
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.root, title=title, filetypes=filetypes)
+        if path:
+            on_chosen(path)

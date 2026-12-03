@@ -1,5 +1,6 @@
 import os
 import time
+import traceback
 import winsound
 from datetime import datetime, date, timedelta
 
@@ -21,18 +22,19 @@ from Storage import (
     check_and_summarize_old_dailies,
 )
 from Config import (
-    GOAL_CHECK_SECONDS,
+    ACCOUNTABILITY_CHECK_SECONDS,
     POLL_INTERVAL,
     SERVER_HOST,
     NO_EXTENSION_ALERT_THRESHOLD,
     SUSPEND_GAP_SECONDS,
     SUMMARY_IGNORED_APPS,
 )
+import Run_Guard
+from Accountability import Accountability
 from Api_Sync import ApiSync
 from Browser_Guard import BrowserGuard
 from Push_Notifier import BlockedContentNotifier
 from Tracker_UI import TrackerUI
-from Work_Goals import GoalChecker
 from Work_Mode import WorkMode
 
 '''
@@ -42,8 +44,13 @@ writes activity rows to the daily CSV, handles midnight rollover, and starts the
 Every poll it also enforces blocking (police()): the full-screen block overlay over a blocked app (the blocked-content
 list always; work mode's allow list while work mode enforces it), work mode learning, the browser tamper check
 (Browser_Guard.py), and work mode's timer/inactivity tick (Work_Mode.py). Its windows live on their own Tk thread
-(Tracker_UI.py). Work goal results (and the friend's Discord alert, at most one a day) are checked at start, at
-midnight, and every GOAL_CHECK_SECONDS (Work_Goals.GoalChecker, on a background thread).
+(Tracker_UI.py).
+
+v1.6 accountability: at start, Run_Guard judges how the last run ended (killed outside an update window = a
+violation) and keeps this run's record + heartbeat; a crash or Ctrl+C is written to it before exiting. Every
+poll, Accountability.poll() picks up update window requests; at start, after midnight and every
+ACCOUNTABILITY_CHECK_SECONDS, Accountability.run() judges finished days and deadlines (work goals, library,
+long-term goal), shows the library / subgoal popups, and sends the friend's 9 AM report (background thread).
 
 Every time a session ends (focus change, suspend, midnight, lock, quit) the finished duration is
 also pushed to the Pi API via Api_Sync (offline-queued if the Pi is unreachable). The CSVs remain
@@ -59,7 +66,8 @@ _work_mode = None  # the running WorkMode, for save_before_exit()
 
 def save_before_exit():
     """Called on Ctrl+C in a terminal run, so a running work mode session is credited up to now rather
-    than up to its last periodic save. (The tray has no Quit; killing it relies on the periodic save.)"""
+    than up to its last periodic save. (The tray has no Quit; ending it relies on the periodic save, and
+    outside an update window ending it is a violation -- see Run_Guard.py.)"""
     if _work_mode is not None:
         _work_mode.checkpoint(datetime.now())
 
@@ -92,8 +100,10 @@ def main():
     print(f"Tracking started. Extension server on {SERVER_HOST}:{port}")
 
     work.startup(datetime.now())  # resumes a work mode session the last run left on
-    goal_checker = GoalChecker()
-    goal_checker.run()
+    accountability = Accountability(ui, work)
+    Run_Guard.start()  # how did the last run end? (may record a violation) + this run's heartbeat
+    accountability.flush_popups()
+    accountability.run()
     last_goal_check = time.monotonic()
     guard = BrowserGuard()
 
@@ -182,11 +192,12 @@ def main():
                 current_url = ""
                 session_start = None
                 work.checkpoint(now)  # yesterday's work mode time is final on disk before it's judged
-                goal_checker.run()
+                accountability.run()
                 last_goal_check = time.monotonic()
-            elif time.monotonic() - last_goal_check >= GOAL_CHECK_SECONDS:
-                goal_checker.run()  # catches a finished day the midnight run didn't get to judge
+            elif time.monotonic() - last_goal_check >= ACCOUNTABILITY_CHECK_SECONDS:
+                accountability.run()  # deadlines, finished days, the friend's 9 AM report
                 last_goal_check = time.monotonic()
+            accountability.poll(now)  # `UPDATE_WINDOW.py` requests
 
             # ── blocked site the extension already redirected away from ──
             # (usually gone before this poll could see it, so notify from the server's record)
@@ -274,7 +285,12 @@ def main():
             sync_session_end(end_time)
             _end_session(daily_csv, end_time)
         save_before_exit()
+        # a quit like any other: judged at the next start (fine inside an update window)
+        Run_Guard.record_exit(Run_Guard.CLEAN, "Ctrl+C in a terminal run")
         print("\nTracking stopped.")
+    except Exception:
+        Run_Guard.record_exit(Run_Guard.CRASH, traceback.format_exc().strip().splitlines()[-1])
+        raise
     finally:
         server.shutdown()
         server.server_close()

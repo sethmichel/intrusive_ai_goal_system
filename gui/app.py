@@ -2,18 +2,18 @@ import ctypes
 import json
 import os
 import sys
+import threading
 import tkinter as tk
 import traceback
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
 GUI_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(GUI_DIR)
 sys.path.insert(0, os.path.join(REPO_DIR, "monitoring_system"))
-sys.path.insert(0, os.path.join(REPO_DIR, "goal_system"))
 
 from App_Log import log, send_output_to_log
 
@@ -21,36 +21,47 @@ from App_Log import log, send_output_to_log
 # would vanish -- keep them in the shared log file instead
 send_output_to_log()
 
+import Claude_Vision
 import Discord_Notifier
+import Library
+import Long_Term_Goals
+import Update_Window
+import Violations
 import Work_Goals
-import goals
-from Config import BLOCKED_CATEGORY, LOG_PATH, SERVER_HOST, SERVER_PORT
+from Config import (BLOCKED_CATEGORY, FREE_PASS_COOLDOWN_DAYS, LIBRARY_VISITS_PER_WEEK, LIBRARY_WINDOW_DAYS,
+                    LOG_PATH, LONG_WORK_DAY_HOURS, NEXT_SUBGOAL_HOURS, SERVER_HOST, SERVER_PORT, SUBGOAL_MAX_DAYS,
+                    UPDATE_WINDOW_HISTORY_IN_REPORT)
 from Item_Categories import check_new_category_name, get_category_names, set_category
 from Server import CONTROL_HEADER, CONTROL_HEADER_VALUE, GUI_PID_HEADER
 from Summary_Reader import (DAY_ABBREVIATIONS, UNCATEGORIZED, category_kind, category_totals, format_day_label,
                             get_range_options, load_summary)
 from Tracker import acquire_single_instance_lock
+from Work_Goals import day_label, hour_label
 from Work_Mode import worked_seconds_by_day
 
 '''
-local tkinter GUI for the goal + monitoring systems (no Pi, no phone). Four screens, switched
+local tkinter GUI for the accountability + monitoring systems (no Pi, no phone). Four screens, switched
 from the top bar:
-  - Goals (home):   add goals, check them off, delete typos. Done goals sink to the bottom
-                    greyed out; overdue not-done goals turn red. See goal_system/goals.py for
-                    when a goal moves to history.
-  - Goal History:   past goals with their due date and whether they were done on time.
+  - Long-Term Goals (home): long-term goal 1 and its subgoals -- set the next subgoal, send the image that
+                    proves the current one is done (checked by Claude), and the done ones
+                    (monitoring_system/Long_Term_Goals.py). Names come from the goals secrets file and
+                    are only ever shown here, at runtime.
   - Monitoring Data: a dropdown (this week / this month / last 14 days); picking an option
                     jumps straight to a summary of apps + websites for that range, read from the
                     monitoring system's monthly summary CSVs, with per-category totals above it
                     and a search box that filters the table as you type. Clicking a row's Type
                     (or right-clicking the row) opens a category dropdown that saves the choice
                     to Categorizing_Items.json (see monitoring_system/Item_Categories.py).
-  - Work Goals:     set today's / tomorrow's work goal (hours of work mode time) and see the last
-                    month day by day: met, missed, or no goal set (monitoring_system/Work_Goals.py).
-The top bar also shows today's work mode time and, on the far right, the work mode button: it starts
-work mode right away, or (while it's on) asks the tracker to open its "end work mode?" friction window.
-Work mode itself runs in the tracker (monitoring_system/Work_Mode.py); this window only talks to it
-over the tracker's localhost server, so the button is disabled while the tracker isn't running.
+  - Work Goals:     set today's / tomorrow's work goal (hours of work mode time) and library days, send a
+                    library photo, use the free pass, the 5-hour-day status, and the last month day by day
+                    (monitoring_system/Work_Goals.py, Library.py).
+  - Friend Reports: every violation (waiting for the 9 AM report, sent, or excused) and the last report
+                    (monitoring_system/Violations.py), plus recent update windows.
+The top bar also shows today's work mode time, an open update window, and, on the far right, the work mode
+button: it starts work mode right away, or (while it's on) asks the tracker to open its "end work mode?"
+friction window. Work mode itself runs in the tracker (monitoring_system/Work_Mode.py); this window only
+talks to it over the tracker's localhost server, so the button is disabled while the tracker isn't running.
+Claude checks (photos, proof images) run on a background thread so the window stays responsive.
 Run via RUN_GUI.py at the repo root (or `python gui/app.py`); the tray app (computer_app/launcher.py)
 opens it the same way. Only one window at a time: starting it again focuses the open one.
 '''
@@ -61,6 +72,7 @@ DAY_CHECK_MS = 60_000  # how often to check whether the date rolled over while t
 STATUS_POLL_MS = 5_000  # how often the work mode button / today's work time ask the tracker for news
 TRACKER_URL = f"http://{SERVER_HOST}:{SERVER_PORT}"
 WORK_LOG_DAYS = 31  # rows in the Work Goals table (plus tomorrow)
+REPORT_ROWS = 200  # rows in the Friend Reports table
 # ignore any system proxy: the tracker is always on this machine
 _tracker_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -75,42 +87,13 @@ COLOR_MUTED = "#6b6b6b"
 COLOR_MET = "#2e7d32"
 COLOR_WORK_ON = "#2e7d32"
 COLOR_WORK_PAUSED = "#ef6c00"
+COLOR_WARNING = "#ef6c00"
 CATEGORIES_PER_ROW = 2  # monitoring screen's category-totals panel
 CATEGORIZE_HINT = ("Click an item's Type (or right-click it) to change its category. "
                    "Ctrl/Shift-click or Ctrl+A to pick several first.")
 TYPE_COLUMN = "#2"  # the "kind" column, as Treeview.identify_column() names it
 SHIFT_OR_CONTROL = 0x0001 | 0x0004  # event.state bits
-
-
-def parse_due_date(text, today):
-    """Accepts 'YYYY-MM-DD', 'M/D/YYYY', 'M/D/YY', or 'M/D'. 'M/D' means the next time that
-    date comes around (this year, or next year if it's already passed)."""
-    text = text.strip()
-    try:
-        return date.fromisoformat(text)
-    except ValueError:
-        pass
-    parts = text.replace("-", "/").split("/")
-    try:
-        if len(parts) == 2:
-            month, day = int(parts[0]), int(parts[1])
-            d = date(today.year, month, day)
-            return d if d >= today else date(today.year + 1, month, day)
-        if len(parts) == 3:
-            month, day, year = int(parts[0]), int(parts[1]), int(parts[2])
-            if year < 100:
-                year += 2000
-            return date(year, month, day)
-    except ValueError:
-        pass
-    raise ValueError(f"Couldn't read due date {text!r}. Use M/D, M/D/YYYY, or YYYY-MM-DD.")
-
-
-def format_due(d, today):
-    """'9/13 Sun' this year, '1/5/2027 Tue' otherwise."""
-    if d.year == today.year:
-        return format_day_label(d)
-    return f"{d.month}/{d.day}/{d.year} {DAY_ABBREVIATIONS[d.weekday()]}"
+IMAGE_TYPES = [("Images", "*.heic *.heif *.jpg *.jpeg *.png *.webp"), ("All files", "*.*")]
 
 
 def tracker_request(path, method="GET"):
@@ -137,6 +120,53 @@ def format_seconds(seconds):
     if minutes:
         return f"{minutes}m"
     return "<1m"
+
+
+def format_due(d, today):
+    """'9/13 Sun' this year, '1/5/2027 Tue' otherwise."""
+    if d.year == today.year:
+        return format_day_label(d)
+    return f"{d.month}/{d.day}/{d.year} {DAY_ABBREVIATIONS[d.weekday()]}"
+
+
+def clock(moment):
+    return hour_label(moment.hour, moment.minute)
+
+
+def when_label(moment, today):
+    """'3:05 PM' today, 'Wed 12/3 3:05 PM' otherwise."""
+    return clock(moment) if moment.date() == today else f"{day_label(moment.date())} {clock(moment)}"
+
+
+def parse_iso(text):
+    try:
+        return datetime.fromisoformat(text) if text else None
+    except (TypeError, ValueError):
+        return None
+
+
+def run_in_background(widget, fn, on_done):
+    """Run fn() on a thread (a Claude check takes seconds) and call on_done(result, error) back on the Tk
+    thread. Unexpected errors are logged with their traceback."""
+    outcome = {}
+
+    def work():
+        try:
+            outcome["result"] = fn()
+        except Exception as e:
+            outcome["error"] = e
+            if not isinstance(e, (ValueError, Claude_Vision.VisionError)):
+                log(f"error in a background GUI action\n{traceback.format_exc()}")
+
+    thread = threading.Thread(target=work, name="gui-background", daemon=True)
+    thread.start()
+
+    def check():
+        if thread.is_alive():
+            widget.after(200, check)
+        else:
+            on_done(outcome.get("result"), outcome.get("error"))
+    widget.after(200, check)
 
 
 class ScrollableFrame(ttk.Frame):
@@ -174,142 +204,189 @@ class ScrollableFrame(ttk.Frame):
         self.canvas.yview_moveto(0)
 
 
-class HomeScreen(ttk.Frame):
+def make_table(parent, columns):
+    """A Treeview with a scrollbar; columns = [(id, heading, width, anchor, stretch)]."""
+    frame = ttk.Frame(parent)
+    tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings")
+    for column, text, width, anchor, stretch in columns:
+        tree.heading(column, text=text, anchor=anchor)
+        tree.column(column, width=width, anchor=anchor, stretch=stretch)
+    tree.tag_configure("good", foreground=COLOR_MET)
+    tree.tag_configure("bad", foreground=COLOR_OVERDUE, background=COLOR_OVERDUE_BG)
+    tree.tag_configure("muted", foreground=COLOR_MUTED)
+    scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=scrollbar.set)
+    tree.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+    return frame, tree
+
+
+class LongTermGoalsScreen(ttk.Frame):
+    """Long-term goal 1: the current subgoal (and proof for it), setting the next one, the done ones."""
+
+    RULES = (f"One subgoal at a time. Each is due by 11:59 PM on its due date, at most {SUBGOAL_MAX_DAYS} days after "
+             f"the day it's set, and can't be changed once set. It's done when an image proving it "
+             f"passes Claude's check. Every day it's overdue, and every {NEXT_SUBGOAL_HOURS} "
+             f"hours after one is done without the next one set, goes in your friend's 9 AM report.")
+
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
-        self._check_vars = []  # keep IntVars alive; tkinter drops the checkbox state if they're GC'd
-
-        ttk.Label(self, text="Goals", style="Heading.TLabel").pack(anchor="w", padx=16, pady=(12, 6))
-
-        add_row = ttk.Frame(self)
-        add_row.pack(fill="x", padx=16, pady=(0, 4))
-        ttk.Label(add_row, text="New goal").grid(row=0, column=0, sticky="w")
-        self.name_entry = ttk.Entry(add_row)
-        self.name_entry.grid(row=0, column=1, sticky="ew", padx=(6, 12))
-        ttk.Label(add_row, text="Due").grid(row=0, column=2, sticky="w")
-        self.due_entry = ttk.Entry(add_row, width=12)
-        self.due_entry.grid(row=0, column=3, padx=(6, 12))
-        ttk.Button(add_row, text="Add", command=self._add).grid(row=0, column=4)
-        add_row.columnconfigure(1, weight=1)
-        for entry in (self.name_entry, self.due_entry):
-            entry.bind("<Return>", lambda e: self._add())
-
-        self.message = ttk.Label(self, text="Due date: M/D, M/D/YYYY, or YYYY-MM-DD", style="Muted.TLabel")
-        self.message.pack(anchor="w", padx=16, pady=(0, 8))
-
-        self.list = ScrollableFrame(self)
-        self.list.pack(fill="both", expand=True, padx=16, pady=(0, 16))
-
-    def _add(self):
-        name = self.name_entry.get().strip()
-        if not name:
-            self._show_message("Type a goal name first.", error=True)
-            return
-        try:
-            due = parse_due_date(self.due_entry.get(), self.app.today)
-        except ValueError as e:
-            self._show_message(str(e), error=True)
-            return
-        goals.add_goal(name, due)
-        self.name_entry.delete(0, "end")
-        self.due_entry.delete(0, "end")
-        self.name_entry.focus_set()
-        self._show_message(f"Added \"{name}\" (due {format_due(due, self.app.today)}).")
-        self.refresh()
+        self.busy = False
+        ttk.Label(self, text="Long-Term Goals", style="Heading.TLabel").pack(anchor="w", padx=16, pady=(12, 6))
+        ttk.Label(self, text=self.RULES, style="Muted.TLabel", wraplength=900, justify="left").pack(
+            anchor="w", padx=16, pady=(0, 10))
+        self.body = ttk.Frame(self)
+        self.body.pack(fill="x", padx=16)
+        self.message = ttk.Label(self, style="Muted.TLabel", wraplength=900, justify="left")
+        self.message.pack(anchor="w", padx=16, pady=(6, 4))
+        ttk.Label(self, text="Done subgoals", style="CategoryTime.TLabel").pack(anchor="w", padx=16, pady=(6, 4))
+        table, self.tree = make_table(self, [("number", "#", 50, "e", False), ("name", "Subgoal", 380, "w", True),
+                                             ("set", "Set", 120, "w", False), ("due", "Due", 120, "w", False),
+                                             ("done", "Done", 170, "w", False)])
+        table.pack(fill="both", expand=True, padx=16, pady=(0, 16))
 
     def _show_message(self, text, error=False):
         self.message.configure(text=text, style="Error.TLabel" if error else "Muted.TLabel")
 
-    def _toggle(self, goal_id, var):
-        goals.set_done(goal_id, bool(var.get()), self.app.today)
-        self.refresh()
-
-    def _delete(self, goal):
-        if messagebox.askyesno("Delete goal", f"Delete \"{goal['name']}\"? This can't be undone.", parent=self):
-            goals.delete_goal(goal["id"])
-            self.refresh()
-
     def refresh(self):
-        today = self.app.today
-        self.list.clear()
-        self._check_vars = []
-        active = goals.get_active_goals(today)
+        now = datetime.now()
+        today = now.date()
+        for child in self.body.winfo_children():
+            child.destroy()
+        goal = Long_Term_Goals.load_goal()
 
-        if not active:
-            tk.Label(self.list.inner, text="No goals yet. Add one above.", bg=COLOR_BG, fg=COLOR_MUTED,
-                     font=self.app.body_font).pack(anchor="w", pady=12)
+        if goal is None:
+            ttk.Label(self.body, text="Long-term goal 1 doesn't have a name yet.").grid(row=0, column=0, columnspan=3,
+                                                                                         sticky="w", pady=(0, 6))
+            ttk.Label(self.body, text="Name").grid(row=1, column=0, sticky="w")
+            self.goal_entry = ttk.Entry(self.body, width=50)
+            self.goal_entry.grid(row=1, column=1, padx=(6, 10), sticky="w")
+            self.goal_entry.bind("<Return>", lambda e: self._create_goal())
+            ttk.Button(self.body, text="Create", command=self._create_goal).grid(row=1, column=2)
+            self._fill_done(None, today)
             return
 
-        for goal in active:
-            overdue = goals.is_overdue(goal, today)
-            fg = COLOR_DONE if goal["done"] else COLOR_OVERDUE if overdue else COLOR_TEXT
-            bg = COLOR_OVERDUE_BG if overdue else COLOR_BG
-
-            border = tk.Frame(self.list.inner, bg=COLOR_ROW_BORDER)
-            border.pack(fill="x", pady=(0, 1))
-            row = tk.Frame(border, bg=bg, padx=6, pady=6)
-            row.pack(fill="x")
-
-            var = tk.IntVar(value=1 if goal["done"] else 0)
-            self._check_vars.append(var)
-            tk.Checkbutton(row, variable=var, bg=bg, activebackground=bg,
-                           command=lambda gid=goal["id"], v=var: self._toggle(gid, v)).grid(row=0, column=0)
-
-            tk.Label(row, text=goal["name"], bg=bg, fg=fg, font=self.app.body_font, anchor="w",
-                     justify="left", wraplength=520).grid(row=0, column=1, sticky="ew", padx=(4, 12))
-
-            due_text = format_due(goals.due_date_of(goal), today)
-            if overdue:
-                due_text += "  (overdue)"
-            tk.Label(row, text=due_text, bg=bg, fg=fg, font=self.app.body_font).grid(row=0, column=2, padx=(0, 8))
-
-            tk.Button(row, text="✕", relief="flat", bd=0, bg=bg, fg=COLOR_MUTED, activebackground=bg,
-                      cursor="hand2", command=lambda g=goal: self._delete(g)).grid(row=0, column=3)
-            row.columnconfigure(1, weight=1)
-
-
-class HistoryScreen(ttk.Frame):
-    def __init__(self, parent, app):
-        super().__init__(parent)
-        self.app = app
-
-        ttk.Label(self, text="Goal History", style="Heading.TLabel").pack(anchor="w", padx=16, pady=(12, 6))
-        self.summary = ttk.Label(self, style="Muted.TLabel")
-        self.summary.pack(anchor="w", padx=16, pady=(0, 8))
-
-        table = ttk.Frame(self)
-        table.pack(fill="both", expand=True, padx=16, pady=(0, 16))
-        self.tree = ttk.Treeview(table, columns=("name", "due", "on_time"), show="headings")
-        self.tree.heading("name", text="Goal", anchor="w")
-        self.tree.heading("due", text="Due date", anchor="w")
-        self.tree.heading("on_time", text="Done on time?", anchor="w")
-        self.tree.column("name", width=420, anchor="w")
-        self.tree.column("due", width=150, anchor="w", stretch=False)
-        self.tree.column("on_time", width=150, anchor="w", stretch=False)
-        self.tree.tag_configure("late", foreground=COLOR_OVERDUE)
-        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-    def refresh(self):
-        today = self.app.today
-        self.tree.delete(*self.tree.get_children())
-        history = goals.get_history_goals(today)
-        on_time_count = 0
-        for goal in history:
-            on_time = goals.was_on_time(goal)
-            on_time_count += on_time
-            self.tree.insert("", "end", values=(
-                goal["name"],
-                format_due(goals.due_date_of(goal), today),
-                "Yes" if on_time else "No (late)",
-            ), tags=() if on_time else ("late",))
-        if history:
-            self.summary.configure(text=f"{on_time_count} of {len(history)} done on time")
+        ttk.Label(self.body, text=f"Long-term goal 1: {goal['name']}", style="CategoryTime.TLabel",
+                  wraplength=900).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        current = goal["current"]
+        if goal["completed"]:
+            ttk.Label(self.body, text="Marked completed. No more subgoals are asked for.", style="Good.TLabel").grid(
+                row=1, column=0, columnspan=4, sticky="w")
+        elif current is not None:
+            due = current["due_date"]
+            days_left = (due - today).days
+            if days_left > 1:
+                state, style = f"{days_left} days left", "TLabel"
+            elif days_left == 1:
+                state, style = "due tomorrow", "TLabel"
+            elif days_left == 0:
+                state, style = "due today (by 11:59 PM)", "Warning.TLabel"
+            else:
+                state, style = (f"{-days_left} day{'s' if days_left != -1 else ''} overdue: every day until it's done "
+                                f"goes in your friend's report"), "Error.TLabel"
+            ttk.Label(self.body, text=f"Current subgoal {current['number']}: {current['name']}", wraplength=900).grid(
+                row=1, column=0, columnspan=4, sticky="w")
+            ttk.Label(self.body, text=f"Set {day_label(current['start_date'])} · due {day_label(due)} · {state}",
+                      style=style).grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 8))
+            self.proof_button = ttk.Button(self.body, text="Send proof it's done…", command=self._send_proof,
+                                           state="disabled" if self.busy else "normal")
+            self.proof_button.grid(row=3, column=0, sticky="w")
+            ttk.Label(self.body, text="an image that proves it's done (a screenshot is fine)",
+                      style="Muted.TLabel").grid(row=3, column=1, columnspan=3, sticky="w", padx=(10, 0))
         else:
-            self.summary.configure(text="No past goals yet. Done goals show up here once their due date passes.")
+            deadline = Long_Term_Goals.next_subgoal_deadline(goal, Violations.tracking_start())
+            if deadline is None:
+                note, style = "Set the next subgoal.", "TLabel"
+            elif deadline > now:
+                note, style = (f"Set the next subgoal by {when_label(deadline, today)}, or it goes in your friend's "
+                               f"report."), "Warning.TLabel"
+            else:
+                note, style = (f"The next subgoal was due to be set by {when_label(deadline, today)}. Every "
+                               f"{NEXT_SUBGOAL_HOURS} hours without one goes in your friend's report."), "Error.TLabel"
+            ttk.Label(self.body, text=note, style=style, wraplength=900).grid(row=1, column=0, columnspan=6,
+                                                                              sticky="w", pady=(0, 6))
+            ttk.Label(self.body, text=f"Subgoal {len(goal['done']) + 1}").grid(row=2, column=0, sticky="w")
+            self.subgoal_entry = ttk.Entry(self.body, width=44)
+            self.subgoal_entry.grid(row=2, column=1, padx=(6, 12), sticky="w")
+            ttk.Label(self.body, text="Due").grid(row=2, column=2, sticky="w")
+            self.due_choices = [today + timedelta(days=i) for i in range(SUBGOAL_MAX_DAYS + 1)]
+            self.due_box = ttk.Combobox(self.body, state="readonly", width=12,
+                                        values=[day_label(d) for d in self.due_choices])
+            self.due_box.grid(row=2, column=3, padx=(6, 12))
+            ttk.Button(self.body, text="Set subgoal", command=self._set_subgoal).grid(row=2, column=4)
+            self.subgoal_entry.bind("<Return>", lambda e: self._set_subgoal())
+        self._fill_done(goal, today)
+
+    def _fill_done(self, goal, today):
+        self.tree.delete(*self.tree.get_children())
+        for subgoal in reversed(goal["done"] if goal else []):
+            done_at = subgoal["completed_at"]
+            late = (done_at.date() - subgoal["due_date"]).days
+            done_text = when_label(done_at, today) + (f" ({late}d late)" if late > 0 else "")
+            self.tree.insert("", "end", values=(subgoal["number"], subgoal["name"], day_label(subgoal["start_date"]),
+                                                day_label(subgoal["due_date"]), done_text),
+                             tags=("bad",) if late > 0 else ())
+
+    def _create_goal(self):
+        name = self.goal_entry.get().strip()
+        try:
+            if name and not messagebox.askyesno("Long-term goal 1", f"Name long-term goal 1:\n\n{name}\n\nIt can't "
+                                                                    f"be renamed here afterwards.", parent=self):
+                return
+            Long_Term_Goals.create_goal(name)
+        except ValueError as e:
+            messagebox.showerror("Long-term goal 1", str(e), parent=self)
+            return
+        self._show_message("")
+        self.refresh()
+
+    def _set_subgoal(self):
+        name = self.subgoal_entry.get().strip()
+        index = self.due_box.current()
+        if not name:
+            messagebox.showerror("Set subgoal", "Type the subgoal's name.", parent=self)
+            return
+        if index < 0:
+            messagebox.showerror("Set subgoal", "Pick its due date.", parent=self)
+            return
+        due = self.due_choices[index]
+        if not messagebox.askyesno("Set subgoal", f"Set this subgoal, due {day_label(due)} at 11:59 PM?\n\n{name}\n\n"
+                                                  f"It can't be changed once it's set.", parent=self):
+            return
+        try:
+            Long_Term_Goals.set_subgoal(name, due)
+        except ValueError as e:
+            messagebox.showerror("Set subgoal", str(e), parent=self)
+            return
+        self._show_message(f"Subgoal set, due {day_label(due)}.")
+        self.refresh()
+
+    def _send_proof(self):
+        path = filedialog.askopenfilename(parent=self, title="Image proving the subgoal is done",
+                                          filetypes=IMAGE_TYPES)
+        if not path:
+            return
+        self.busy = True
+        self.proof_button.configure(state="disabled")
+        self._show_message("Checking the image with Claude… (a few seconds)")
+        run_in_background(self, lambda: Long_Term_Goals.submit_proof(path), self._proof_checked)
+
+    def _proof_checked(self, result, error):
+        self.busy = False
+        self._show_message("")
+        self.refresh()
+        if error is not None:
+            text = str(error) if isinstance(error, (ValueError, Claude_Vision.VisionError)) else \
+                f"Something went wrong: {type(error).__name__}: {error}\n\nDetails are in {LOG_PATH}"
+            messagebox.showerror("Proof not checked", text, parent=self)
+            return
+        approved, message = result
+        if approved:
+            messagebox.showinfo("Subgoal done", message, parent=self)
+        else:
+            messagebox.showwarning("Proof not accepted", f"{message}\n\nThe subgoal isn't done yet. You can send "
+                                                         f"another image.", parent=self)
 
 
 class MonitoringScreen(ttk.Frame):
@@ -521,24 +598,31 @@ class MonitoringScreen(ttk.Frame):
 
 
 class WorkGoalsScreen(ttk.Frame):
-    """Set today's / tomorrow's work goal, and the last month of results, one row per day."""
+    """Today's / tomorrow's work goal and library day, the library photo, the free pass, the 5-hour-day
+    status, and the last month of results, one row per day."""
 
     RESULT_LABELS = {
         Work_Goals.MET: "Met",
         Work_Goals.MISSED: "Missed",
         Work_Goals.NO_GOAL: "No goal set",
+        Work_Goals.FREE_PASS: "Free pass",
         Work_Goals.IN_PROGRESS: "In progress",
         Work_Goals.UPCOMING: "Upcoming",
         Work_Goals.NOT_TRACKED: "Before tracking started",
     }
+    LIBRARY_RULES = (f"Library: a library day needs a photo taken at the library that day, sent by 4 hours after it's "
+                     f"asked for (9:30 AM, or when today is made a library day if later; today can be made one until "
+                     f"3 PM, and that can't be undone). Every {LIBRARY_WINDOW_DAYS} days in a row need "
+                     f"{LIBRARY_VISITS_PER_WEEK} approved library photo{'s' if LIBRARY_VISITS_PER_WEEK != 1 else ''} "
+                     f"(any day counts). Copy the photo from your phone to this PC first; HEIC is fine.")
 
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
 
         ttk.Label(self, text="Work Goals", style="Heading.TLabel").pack(anchor="w", padx=16, pady=(12, 6))
-        ttk.Label(self, text=Work_Goals.rules_text(), style="Muted.TLabel", wraplength=800,
-                  justify="left").pack(anchor="w", padx=16, pady=(0, 10))
+        ttk.Label(self, text=Work_Goals.rules_text() + "\n" + self.LIBRARY_RULES, style="Muted.TLabel",
+                  wraplength=980, justify="left").pack(anchor="w", padx=16, pady=(0, 10))
 
         form = ttk.Frame(self)
         form.pack(fill="x", padx=16, pady=(0, 4))
@@ -553,34 +637,36 @@ class WorkGoalsScreen(ttk.Frame):
             button = ttk.Button(form, command=lambda w=which: self._set(w))
             button.grid(row=i, column=3)
             entry.bind("<Return>", lambda e, w=which: self._set(w))
-            self.rows[which] = (title, state, entry, button)
-        ttk.Label(form, text="hours, e.g. 3, 2.5 or 2:30", style="Muted.TLabel").grid(
-            row=0, column=4, rowspan=2, sticky="w", padx=(12, 0))
+            library_var = tk.BooleanVar(value=False)
+            library = ttk.Checkbutton(form, text="Library day", variable=library_var,
+                                      command=lambda w=which: self._toggle_library(w))
+            library.grid(row=i, column=4, padx=(16, 0))
+            self.rows[which] = (title, state, entry, button, library, library_var)
+        ttk.Label(form, text="hours, e.g. 3, 4.5 or 3:30", style="Muted.TLabel").grid(
+            row=0, column=5, rowspan=2, sticky="w", padx=(16, 0))
 
-        self.message = ttk.Label(self, style="Muted.TLabel")
-        self.message.pack(anchor="w", padx=16, pady=(4, 2))
-        self.summary = ttk.Label(self, style="CategoryTime.TLabel")
-        self.summary.pack(anchor="w", padx=16, pady=(0, 2))
-        self.alert_note = ttk.Label(self, style="Muted.TLabel")
-        self.alert_note.pack(anchor="w", padx=16, pady=(0, 8))
+        status = ttk.Frame(self)
+        status.pack(fill="x", padx=16, pady=(8, 0))
+        self.library_state = ttk.Label(status, wraplength=760, justify="left")
+        self.library_state.grid(row=0, column=0, sticky="w", pady=2)
+        self.photo_button = ttk.Button(status, text="Send library photo…", command=self._send_library_photo)
+        self.photo_button.grid(row=0, column=1, sticky="e", padx=(12, 0))
+        self.long_day_state = ttk.Label(status, wraplength=760, justify="left")
+        self.long_day_state.grid(row=1, column=0, sticky="w", pady=2)
+        self.pass_state = ttk.Label(status, wraplength=760, justify="left")
+        self.pass_state.grid(row=2, column=0, sticky="w", pady=2)
+        self.pass_button = ttk.Button(status, text="Use today's free pass…", command=self._use_free_pass)
+        self.pass_button.grid(row=2, column=1, sticky="e", padx=(12, 0))
+        status.columnconfigure(0, weight=1)
 
-        table = ttk.Frame(self)
+        self.message = ttk.Label(self, style="Muted.TLabel", wraplength=980, justify="left")
+        self.message.pack(anchor="w", padx=16, pady=(4, 6))
+
+        table, self.tree = make_table(self, [("day", "Date", 130, "w", False), ("goal", "Goal", 90, "e", False),
+                                             ("worked", "Work mode time", 130, "e", False),
+                                             ("result", "Result", 180, "w", False),
+                                             ("library", "Library", 220, "w", True)])
         table.pack(fill="both", expand=True, padx=16, pady=(0, 16))
-        self.tree = ttk.Treeview(table, columns=("day", "goal", "worked", "result"), show="headings")
-        for column, text, width, anchor in (("day", "Date", 160, "w"), ("goal", "Goal", 110, "e"),
-                                            ("worked", "Work mode time", 140, "e"), ("result", "Result", 200, "w")):
-            self.tree.heading(column, text=text, anchor=anchor)
-            self.tree.column(column, width=width, anchor=anchor, stretch=column == "result")
-        self.tree.tag_configure("good", foreground=COLOR_MET)
-        self.tree.tag_configure("bad", foreground=COLOR_OVERDUE, background=COLOR_OVERDUE_BG)
-        self.tree.tag_configure("muted", foreground=COLOR_MUTED)
-        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-    def _day_label(self, d):
-        return f"{d:%a} {d.month}/{d.day}"
 
     def _show_message(self, text, error=False):
         self.message.configure(text=text, style="Error.TLabel" if error else "Muted.TLabel")
@@ -588,7 +674,7 @@ class WorkGoalsScreen(ttk.Frame):
     def _set(self, which):
         now = datetime.now()
         day = now.date() if which == "today" else now.date() + timedelta(days=1)
-        _, _, entry, _ = self.rows[which]
+        entry = self.rows[which][2]
         try:
             hours = Work_Goals.parse_hours(entry.get())
             if which == "today" and not messagebox.askyesno(
@@ -604,21 +690,104 @@ class WorkGoalsScreen(ttk.Frame):
         self._show_message(f"{which.capitalize()}'s goal is set to {Work_Goals.format_hm(hours * 3600)}.")
         self.refresh(keep_message=True)
 
+    def _toggle_library(self, which):
+        now = datetime.now()
+        day = now.date() if which == "today" else now.date() + timedelta(days=1)
+        var = self.rows[which][5]
+        on = bool(var.get())
+        _, deadline = Library.schedule(day, now if which == "today" else None)
+        if on and which == "today" and not messagebox.askyesno(
+                "Library day", f"Make today a library day?\n\nA photo taken at the library today has to be sent by "
+                               f"{clock(deadline)}. This can't be undone.", parent=self):
+            var.set(False)
+            return
+        try:
+            Work_Goals.set_library_day(day, on, now)
+        except ValueError as e:
+            var.set(not on)
+            messagebox.showerror("Library day", str(e), parent=self)
+            return
+        if on:
+            self._show_message(f"{which.capitalize()} is a library day: the photo is due by {clock(deadline)}.")
+        else:
+            self._show_message(f"{which.capitalize()} isn't a library day anymore.")
+        self.refresh(keep_message=True)
+
+    def _send_library_photo(self):
+        path = filedialog.askopenfilename(parent=self, title="Library photo taken today", filetypes=IMAGE_TYPES)
+        if not path:
+            return
+        self.photo_button.configure(state="disabled")
+        self._show_message("Checking the photo with Claude… (a few seconds)")
+        run_in_background(self, lambda: Library.submit_photo(path), self._photo_checked)
+
+    def _photo_checked(self, result, error):
+        self.photo_button.configure(state="normal")
+        self._show_message("")
+        self.refresh(keep_message=True)
+        if error is not None:
+            messagebox.showerror("Library photo", f"Something went wrong: {type(error).__name__}: {error}\n\n"
+                                                  f"Details are in {LOG_PATH}", parent=self)
+            return
+        status, message = result
+        if status == Library.APPROVED:
+            messagebox.showinfo("Library photo approved", message, parent=self)
+        elif status == Library.PENDING:
+            messagebox.showinfo("Library photo saved", message, parent=self)
+        elif status == Library.REJECTED:
+            messagebox.showwarning("Library photo not accepted", message, parent=self)
+        else:
+            messagebox.showerror("Library photo not sent", message, parent=self)
+
+    def _use_free_pass(self):
+        today = date.today()
+        if not messagebox.askyesno(
+                "Free pass", f"Use the free pass for today ({day_label(today)})?\n\nToday's work goal and library day "
+                             f"won't count against you. It isn't a {LONG_WORK_DAY_HOURS}-hour day or a library visit, "
+                             f"and the next one is available {day_label(today + timedelta(days=FREE_PASS_COOLDOWN_DAYS))}.",
+                parent=self):
+            return
+        try:
+            Work_Goals.use_free_pass()
+        except ValueError as e:
+            messagebox.showerror("Free pass", str(e), parent=self)
+            return
+        self._show_message("Free pass used for today.")
+        self.refresh(keep_message=True)
+
+    def _library_cell(self, d, library_days, subs, approved, now):
+        """(text, missed?) for the Library column."""
+        if d in library_days:
+            _, deadline = Library.schedule(d, library_days[d])
+            status = Library.day_status(d, deadline, subs)
+            if status["approved_at"] is not None:
+                return "Library day: approved", False
+            if status["pending"]:
+                return "Library day: waiting for Claude", False
+            if deadline > now:
+                return f"Library day: due {clock(deadline)}", False
+            return "Library day: no photo", True
+        if d in approved:
+            return "Visit (photo approved)", False
+        return "", False
+
     def refresh(self, keep_message=False):
         now = datetime.now()
         today = now.date()
         tomorrow = today + timedelta(days=1)
         goal_by_day = Work_Goals.load_goals()
+        library_days = Work_Goals.library_days()
+        passes = Work_Goals.free_pass_days()
         worked = worked_seconds_by_day()
         if self.app.tracker_status is not None:
             worked[today] = self.app.tracker_status.get("today_seconds", 0)  # includes the stretch still running
-        start = Work_Goals.tracking_start()
+        start = Violations.tracking_start()
         if not keep_message:
             self._show_message("")
 
         for which, day in (("today", today), ("tomorrow", tomorrow)):
-            title, state, entry, button = self.rows[which]
-            title.configure(text=f"{which.capitalize()} ({self._day_label(day)}):")
+            title, state, entry, button, library, library_var = self.rows[which]
+            title.configure(text=f"{which.capitalize()} ({day_label(day)}):")
             goal = goal_by_day.get(day)
             allowed, reason = Work_Goals.can_set_goal(day, now)
             if goal is None:
@@ -630,54 +799,195 @@ class WorkGoalsScreen(ttk.Frame):
             button.configure(text="Change" if goal is not None else "Set")
             for widget in (entry, button):
                 widget.configure(state="normal" if allowed else "disabled")
+            is_library = day in library_days
+            library_var.set(is_library)
+            can_toggle, _ = Work_Goals.can_set_library(day, not is_library, now)
+            library.configure(state="normal" if can_toggle else "disabled")
 
+        self._show_library_state(now, start)
+        self._show_long_day_state(today, worked, start)
+        self._show_pass_state(today, passes)
+
+        subs = Library.submissions()
+        approved = Library.approved_days()
         self.tree.delete(*self.tree.get_children())
-        days = [tomorrow] + [today - timedelta(days=i) for i in range(WORK_LOG_DAYS)]
-        for d in days:
-            result = Work_Goals.day_result(d, goal_by_day, worked, today, start)
-            if d == tomorrow and d not in goal_by_day:
+        for d in [tomorrow] + [today - timedelta(days=i) for i in range(WORK_LOG_DAYS)]:
+            if d == tomorrow and d not in goal_by_day and d not in library_days:
                 continue
+            result = Work_Goals.day_result(d, goal_by_day, worked, today, start, passes)
+            library_text, library_missed = self._library_cell(d, library_days, subs, approved, now)
             goal = goal_by_day.get(d)
-            tag = ("good",) if result == Work_Goals.MET else ("bad",) if result in Work_Goals.BAD_RESULTS else \
+            bad = result in Work_Goals.BAD_RESULTS or (
+                library_missed and result not in (Work_Goals.FREE_PASS, Work_Goals.NOT_TRACKED))
+            tag = ("bad",) if bad else ("good",) if result in (Work_Goals.MET, Work_Goals.FREE_PASS) else \
                 ("muted",) if result in (Work_Goals.NOT_TRACKED, Work_Goals.UPCOMING) else ()
             self.tree.insert("", "end", values=(
-                self._day_label(d) if d.year == today.year else f"{d.month}/{d.day}/{d.year}",
+                day_label(d) if d.year == today.year else f"{d.month}/{d.day}/{d.year}",
                 Work_Goals.format_hm(goal) if goal is not None else "—",
                 format_seconds(worked.get(d, 0)) if d <= today else "",
                 self.RESULT_LABELS.get(result, result),
+                library_text,
             ), tags=tag)
 
-        yesterday = today - timedelta(days=1)
-        if start is None:
-            self.summary.configure(text="Friend alerts start once the tracker has run (from its next full day).")
-        elif start > yesterday:
-            self.summary.configure(text=f"Friend alerts count days from {self._day_label(start)} on.")
+    def _show_library_state(self, now, start):
+        plan = Library.today_plan(now)
+        style = "TLabel"
+        if plan is None:
+            text = "Today isn't a library day."
+        elif plan["approved_at"] is not None:
+            text, style = f"Today is a library day: photo approved ({clock(plan['approved_at'])}).", "Good.TLabel"
+        elif plan["pending"]:
+            text = "Today is a library day: your photo is saved and waiting for Claude (the tracker keeps retrying)."
+        elif now < plan["deadline"]:
+            minutes = int((plan["deadline"] - now).total_seconds() // 60)
+            left = f"{minutes // 60}h {minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
+            text, style = (f"Today is a library day: send a photo taken at the library today by "
+                           f"{clock(plan['deadline'])} ({left} left)."), "Warning.TLabel"
         else:
-            bad = Work_Goals.bad_days_in_window(yesterday, goal_by_day, worked, today, start)
-            limit = Work_Goals.BAD_DAYS_BEFORE_ALERT
-            note = ("one more messages your friend" if len(bad) == limit - 1 else
-                    "each new one messages your friend" if len(bad) >= limit else f"{limit} messages your friend")
-            self.summary.configure(text=f"Bad days in the last {Work_Goals.BAD_DAY_WINDOW_DAYS} finished days: "
-                                        f"{len(bad)} ({note})")
-        notes = [] if Discord_Notifier.is_configured() else [
-            "Friend alerts aren't set up yet (the Discord info file is missing or incomplete), so none are sent."]
-        alert = Work_Goals.last_alert()
-        try:
-            alert_on, alert_about = date.fromisoformat(alert["on"]), date.fromisoformat(alert["about"])
-        except (TypeError, KeyError, ValueError):
-            alert_on = None
-        if alert_on is not None:
-            notes.append(f"Last friend alert: {self._day_label(alert_on)}, about {self._day_label(alert_about)} "
-                         f"({'sent' if alert.get('sent') else 'not sent, see activity_tracker.log'}).")
-        self.alert_note.configure(text=" ".join(notes))
+            text, style = (f"Today was a library day, and no photo was approved by {clock(plan['deadline'])}."), \
+                "Error.TLabel"
+        visits, first = Library.visits_in_window(now.date())
+        text += (f" Library visits in the last {LIBRARY_WINDOW_DAYS} days (since {day_label(first)}): {visits} of "
+                 f"{LIBRARY_VISITS_PER_WEEK}.")
+        if visits < LIBRARY_VISITS_PER_WEEK and start is not None and first >= start:
+            text += " Without one today, tonight goes in your friend's report."
+            if style in ("TLabel", "Good.TLabel"):
+                style = "Warning.TLabel"
+        self.library_state.configure(text=text, style=style)
+
+    def _show_long_day_state(self, today, worked, start):
+        last, needed_by = Work_Goals.long_day_status(today, worked, start)
+        hours = LONG_WORK_DAY_HOURS
+        style = "TLabel"
+        if needed_by is None:
+            text = f"{hours}-hour days count from the tracker's first full day."
+        elif last == today:
+            text, style = (f"Today is a {hours}-hour day. The next one is needed by {day_label(needed_by)}."), \
+                "Good.TLabel"
+        else:
+            since = f"Last {hours}-hour day: {day_label(last)}." if last else f"No {hours}-hour day yet."
+            if needed_by < today:
+                text, style = (f"{since} One was needed by {day_label(needed_by)}: every day until there is one goes "
+                               f"in your friend's report."), "Error.TLabel"
+            else:
+                when = "today" if needed_by == today else day_label(needed_by)
+                text = f"{since} The next one is needed by {when}."
+                if needed_by <= today + timedelta(days=1):
+                    style = "Warning.TLabel"
+        self.long_day_state.configure(text=text, style=style)
+
+    def _show_pass_state(self, today, passes):
+        available, next_day, last = Work_Goals.free_pass_status(today)
+        if today in passes:
+            text, style = ("Free pass used today: today's work goal and library day don't count against you."), \
+                "Good.TLabel"
+        elif available:
+            used = f", last used {day_label(last)}" if last else ""
+            text, style = f"Free pass: available (one every {FREE_PASS_COOLDOWN_DAYS} days{used}).", "TLabel"
+        else:
+            text, style = f"Free pass: used {day_label(last)}; available again {day_label(next_day)}.", "Muted.TLabel"
+        self.pass_state.configure(text=text, style=style)
+        self.pass_button.configure(state="normal" if available else "disabled")
+
+
+class FriendReportsScreen(ttk.Frame):
+    """Everything that goes in the friend's report: waiting, sent, or excused, plus the last report."""
+
+    SECTION_LABELS = {
+        Violations.WORK: "Work",
+        Violations.LIBRARY: "Library",
+        Violations.GOAL: "Long-term goal",
+        Violations.APP_CLOSED: "Tracker closed",
+        Violations.UPDATE_WINDOW: "Update window",
+    }
+    EXPLANATION = ("Each of these is pushed to your phone when it's recorded. Everything waiting goes to your friend "
+                   "in one Discord message at 9 AM (or the first time the tracker runs after that), and that message "
+                   "is pushed to your phone too. A work goal or library day on a free-pass day is excused.")
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        ttk.Label(self, text="Friend Reports", style="Heading.TLabel").pack(anchor="w", padx=16, pady=(12, 6))
+        ttk.Label(self, text=self.EXPLANATION, style="Muted.TLabel", wraplength=980, justify="left").pack(
+            anchor="w", padx=16, pady=(0, 10))
+        self.status = ttk.Label(self, style="CategoryTime.TLabel")
+        self.status.pack(anchor="w", padx=16, pady=(0, 2))
+        self.note = ttk.Label(self, wraplength=980, justify="left")
+        self.note.pack(anchor="w", padx=16, pady=(0, 8))
+        table, self.tree = make_table(self, [("when", "When", 150, "w", False), ("kind", "Kind", 130, "w", False),
+                                             ("what", "What your friend sees", 480, "w", True),
+                                             ("status", "Status", 190, "w", False)])
+        table.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+
+    def refresh(self):
+        now = datetime.now()
+        today = now.date()
+        passes = Work_Goals.free_pass_days()
+        waiting = Violations.waiting()
+        dues = [v["due"] for v in waiting if v["due"] is not None]
+        if not waiting:
+            self.status.configure(text="Nothing is waiting for your friend's report.", style="Good.TLabel")
+        else:
+            first = min(dues) if dues else now
+            when = "goes out at the tracker's next check" if first <= now else f"goes out {when_label(first, today)}"
+            self.status.configure(text=f"{len(waiting)} waiting for your friend's report (the next one {when}).",
+                                  style="Error.TLabel")
+
+        notes = []
+        if not Discord_Notifier.is_configured():
+            notes.append("Discord isn't set up (the Discord info file is missing or incomplete), so reports can't "
+                         "be sent.")
+        _, entry = Violations.last_report()
+        if entry:
+            sent = parse_iso(entry.get("sent_at"))
+            if sent:
+                count = len(entry.get("keys") or [])
+                notes.append(f"Last report: sent {when_label(sent, today)} ({count} item{'s' if count != 1 else ''}).")
+            else:
+                notes.append(f"Last report: not sent yet ({entry.get('why') or 'see activity_tracker.log'}); the "
+                             f"tracker keeps retrying.")
+        current = Update_Window.open_window(now)
+        if current:
+            notes.append(f"An update window is open until {clock(current['end'])}.")
+        windows = Update_Window.windows()[-UPDATE_WINDOW_HISTORY_IN_REPORT:]
+        if windows:
+            notes.append("Recent update windows: " + ", ".join(
+                f"{day_label(w['start'].date())} {clock(w['start'])}" for w in reversed(windows)) + ".")
+        self.note.configure(text="\n".join(notes))
+
+        self.tree.delete(*self.tree.get_children())
+        for v in Violations.recent(REPORT_ROWS):
+            occurred = parse_iso(v.get("occurred_at"))
+            status = v.get("status")
+            try:
+                day = date.fromisoformat(v.get("day"))
+            except (TypeError, ValueError):
+                day = None
+            if status == Violations.SENT:
+                sent = parse_iso(v.get("sent_at"))
+                text, tag = (f"Sent {when_label(sent, today)}" if sent else "Sent"), ()
+            elif status == Violations.EXCUSED:
+                text, tag = "Excused (free pass)", ("muted",)
+            elif v.get("excusable_by_pass") and day in passes:
+                text, tag = "Excused by the free pass", ("muted",)
+            else:
+                due = parse_iso(v.get("due_at"))
+                text = "Waiting: next report" if due is None or due <= now else f"Waiting: {when_label(due, today)}"
+                tag = ("bad",)
+            self.tree.insert("", "end", values=(
+                when_label(occurred, today) if occurred else "",
+                self.SECTION_LABELS.get(v.get("section"), v.get("section")),
+                v.get("text", ""),
+                text,
+            ), tags=tag)
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(WINDOW_TITLE)
-        self.geometry("1050x680")
-        self.minsize(870, 440)
+        self.geometry("1100x720")
+        self.minsize(900, 460)
         self.today = date.today()
         self.tracker_status = None  # last /work_mode/status reply, None while the tracker isn't answering
 
@@ -685,43 +995,55 @@ class App(tk.Tk):
 
         top_bar = ttk.Frame(self, padding=(12, 10))
         top_bar.pack(fill="x")
-        ttk.Button(top_bar, text="Goals", command=self.show_home).pack(side="left")
-        ttk.Button(top_bar, text="Goal History", command=self.show_history).pack(side="left", padx=(8, 0))
+        # far right, packed first so the labels on the left can never squeeze it out; a tk.Button (not ttk)
+        # so its color can show the state
+        self.work_button = tk.Button(top_bar, font=(self.body_font.actual("family"), 11, "bold"), padx=12,
+                                     relief="groove", cursor="hand2", command=self._on_work_button)
+        self.work_button.pack(side="right")
+        self._button_default_bg = self.work_button.cget("bg")
+        ttk.Button(top_bar, text="Long-Term Goals", command=self.show_goals).pack(side="left")
 
         # clicking opens the dropdown; picking an option goes straight to that summary
         self.monitoring_menu = tk.Menu(self, tearoff=False, postcommand=self._build_monitoring_menu)
         ttk.Menubutton(top_bar, text="Monitoring Data", menu=self.monitoring_menu,
                        direction="below").pack(side="left", padx=(8, 0))
         ttk.Button(top_bar, text="Work Goals", command=self.show_work_goals).pack(side="left", padx=(8, 0))
+        ttk.Button(top_bar, text="Friend Reports", command=self.show_reports).pack(side="left", padx=(8, 0))
         self.work_time_label = ttk.Label(top_bar, style="CategoryTime.TLabel")
         self.work_time_label.pack(side="left", padx=(16, 0))
-        # far right; a tk.Button (not ttk) so its color can show the state
-        self.work_button = tk.Button(top_bar, font=(self.body_font.actual("family"), 11, "bold"), padx=12,
-                                     relief="groove", cursor="hand2", command=self._on_work_button)
-        self.work_button.pack(side="right")
-        self._button_default_bg = self.work_button.cget("bg")
+        self.top_bar = top_bar
+        # shown under the top bar only while an update window is open
+        self.update_banner = tk.Label(self, bg=COLOR_WARNING, fg="white", anchor="w", padx=14, pady=4,
+                                      font=(self.body_font.actual("family"), 11, "bold"))
         ttk.Separator(self, orient="horizontal").pack(fill="x")
 
         container = ttk.Frame(self)
         container.pack(fill="both", expand=True)
         container.rowconfigure(0, weight=1)
         container.columnconfigure(0, weight=1)
-        self.home = HomeScreen(container, self)
-        self.history = HistoryScreen(container, self)
+        self.goals = LongTermGoalsScreen(container, self)
         self.monitoring = MonitoringScreen(container, self)
         self.work_goals = WorkGoalsScreen(container, self)
-        for screen in (self.home, self.history, self.monitoring, self.work_goals):
+        self.reports = FriendReportsScreen(container, self)
+        for screen in (self.goals, self.monitoring, self.work_goals, self.reports):
             screen.grid(row=0, column=0, sticky="nsew")
 
         self.current = None
         self._poll_status()
-        self.show_home()
+        self.show_goals()
         self.after(DAY_CHECK_MS, self._check_day)
 
     # ── work mode (runs in the tracker; this only asks it) ──
 
     def _poll_status(self):
         self._apply_status(tracker_request("/work_mode/status"))
+        current = Update_Window.open_window()
+        if current:
+            self.update_banner.configure(text=f"Update window open until {clock(current['end'])}: the tracker may be "
+                                              f"closed and restarted until then.")
+            self.update_banner.pack(fill="x", after=self.top_bar)
+        else:
+            self.update_banner.pack_forget()
         self.after(STATUS_POLL_MS, self._poll_status)
 
     def _apply_status(self, status):
@@ -732,7 +1054,7 @@ class App(tk.Tk):
             self.work_button.configure(text="Work mode (tracker not running)", state="disabled",
                                        bg=self._button_default_bg, fg=COLOR_TEXT)
             return
-        learning = "" if status.get("enforce") else "  (learning mode)"
+        learning = "" if status.get("enforce") else " (learning)"
         self.work_time_label.configure(
             text=f"Today's work mode time: {format_seconds(status.get('today_seconds', 0))}{learning}")
         if status.get("starting"):
@@ -774,6 +1096,8 @@ class App(tk.Tk):
         style.configure("Heading.TLabel", font=(self.body_font.actual("family"), 16, "bold"))
         style.configure("Muted.TLabel", foreground=COLOR_MUTED)
         style.configure("Error.TLabel", foreground=COLOR_OVERDUE)
+        style.configure("Warning.TLabel", foreground=COLOR_WARNING)
+        style.configure("Good.TLabel", foreground=COLOR_MET)
         bold = (self.body_font.actual("family"), 11, "bold")
         style.configure("CategoryTime.TLabel", font=bold)
         style.configure("CategoryBlocked.TLabel", foreground=COLOR_OVERDUE)
@@ -794,13 +1118,9 @@ class App(tk.Tk):
         self.current = screen
         screen.tkraise()
 
-    def show_home(self):
-        self.home.refresh()
-        self._show(self.home)
-
-    def show_history(self):
-        self.history.refresh()
-        self._show(self.history)
+    def show_goals(self):
+        self.goals.refresh()
+        self._show(self.goals)
 
     def show_monitoring(self, label, start, end):
         self.monitoring.show_range(label, start, end)
@@ -810,12 +1130,15 @@ class App(tk.Tk):
         self.work_goals.refresh()
         self._show(self.work_goals)
 
+    def show_reports(self):
+        self.reports.refresh()
+        self._show(self.reports)
+
     def _check_day(self):
-        """If the window stays open past midnight, re-sort goals (turn overdue ones red,
-        move finished ones to history)."""
+        """If the window stays open past midnight, refresh the screen that's showing (days, deadlines)."""
         if date.today() != self.today:
             self.today = date.today()
-            if self.current in (self.home, self.history, self.work_goals):
+            if self.current in (self.goals, self.work_goals, self.reports):
                 self.current.refresh()
         self.after(DAY_CHECK_MS, self._check_day)
 

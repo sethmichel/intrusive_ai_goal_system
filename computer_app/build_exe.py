@@ -21,27 +21,29 @@ directly. So: added a new import? Rebuild. The self-test at the end says if anyt
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(BASE_DIR)
-SOURCE_DIRS = ("monitoring_system", "goal_system", "gui", "computer_app")
+SOURCE_DIRS = ("monitoring_system", "gui", "computer_app")
 SKIP_FILES = {"dashboard.py"}  # the paused Pi dashboard (pywebview), not part of the app
 # imported in ways the scan can't see (inside functions of libraries, plugins)
 EXTRA_IMPORTS = ["PIL.IcoImagePlugin", "PIL.ImageDraw", "pystray._win32", "tkinter.ttk", "tkinter.font",
-                 "tkinter.messagebox", "tkinter.simpledialog", "numpy"]
+                 "tkinter.messagebox", "tkinter.simpledialog", "tkinter.filedialog", "numpy"]
+# packages whose submodules / data files load lazily (the Claude SDK, HEIC support)
+COLLECT_ALL = ["anthropic", "pillow_heif", "certifi"]
 DIST_DIR = os.path.join(BASE_DIR, "dist")
 EXE_PATH = os.path.join(DIST_DIR, "ActivityTracker", "ActivityTracker.exe")
 ICON_PATH = os.path.join(BASE_DIR, "icon.ico")
 
 VERSION_INFO = """VSVersionInfo(
-  ffi=FixedFileInfo(filevers=(1, 5, 0, 0), prodvers=(1, 5, 0, 0), mask=0x3f, flags=0x0, OS=0x40004,
+  ffi=FixedFileInfo(filevers=(1, 6, 0, 0), prodvers=(1, 6, 0, 0), mask=0x3f, flags=0x0, OS=0x40004,
                     fileType=0x1, subtype=0x0, date=(0, 0)),
   kids=[
     StringFileInfo([StringTable('040904B0', [
       StringStruct('CompanyName', 'Activity Tracker'),
       StringStruct('FileDescription', 'Activity Tracker'),
-      StringStruct('FileVersion', '1.5'),
+      StringStruct('FileVersion', '1.6'),
       StringStruct('InternalName', 'ActivityTracker'),
       StringStruct('OriginalFilename', 'ActivityTracker.exe'),
       StringStruct('ProductName', 'Activity Tracker'),
-      StringStruct('ProductVersion', '1.5')])]),
+      StringStruct('ProductVersion', '1.6')])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
 )
@@ -86,6 +88,8 @@ def main():
                    "--log-level", "WARN"]
         for module in modules:
             command += ["--hidden-import", module]
+        for package in COLLECT_ALL:
+            command += ["--collect-all", package]
         command.append(os.path.join(BASE_DIR, "exe_entry.py"))
         print(f"building with {len(modules)} forced imports...")
         subprocess.run(command, check=True)

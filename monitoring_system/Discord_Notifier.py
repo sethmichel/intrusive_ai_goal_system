@@ -5,27 +5,34 @@ import urllib.request
 
 from App_Log import log
 from Config import DISCORD_INFO_PATH
-from Push_Notifier import send_push_notification
+from Push_Notifier import send_push_notification, split_text
 
 '''
-messages a friend on Discord when work goals are missed (see Work_Goals.py): a bot that's in a server
-we're both in sends them a direct message. Plain Discord REST API over urllib, no gateway connection.
+messages a friend on Discord: a bot that's in a server we're both in sends them a direct message. Plain
+Discord REST API over urllib, no gateway connection. Only Violations.py sends real messages (the daily
+report, one a day); see there for when and what.
 
 Everything about it is read from Config.DISCORD_INFO_PATH (outside the repo, never copied into it, never
 logged), one "key=value" per line:
-    bot_token=...             the bot's token (Discord developer portal -> the application -> Bot)
-    friend_snowflake_id=...   the friend's user id (Discord Developer Mode -> right-click them -> Copy User ID)
-    message=...               optional: your own words, put at the top of every alert (Work_Goals adds the
-                              missed days below it). One line; write \\n for a line break.
+    bot_token=...               the bot's token (Discord developer portal -> the application -> Bot)
+    friend_snowflake_id=...     the friend's user id (Discord Developer Mode -> right-click them -> Copy User ID)
+  your own words, put above each kind of violation in the report (all optional; write \\n for a line break):
+    failed_workgoal_message=...   missed / unset work goals, no 5-hour day in a week
+    app_exited_out_message=...    the tracker was shut off (killed) outside an update window
+    update_window_mode_message=...  an update window was opened
+    library_message=...           a missed library photo, too few library visits in a week
+    failed_subgoal_message=...    an overdue subgoal, or no next subgoal set in time (long-term goals
+                                  themselves have no due date, so they have no message of their own)
+    (message=... is v1.5's name for failed_workgoal_message and still works)
+Other keys in the file (app_id, public_key, ...) are ignored.
 
 For a DM to go through, the bot has to share a server with the friend, the friend has to allow DMs
 from that server's members, and the bot has to have connected to Discord's gateway at least once
 (true for any bot that has ever been online).
 
-There's no queue or retry: send_message() tries once, and a failure is logged and dropped. Work_Goals
-calls it at most once a day. Every send, sent or failed, also pushes a short Pushover status to the
-phone (never the message itself), so a setup that breaks months later doesn't go unnoticed.
-`python Discord_Notifier.py --test` sends a test DM to check the setup.
+send_message() tries once and reports why it failed; Violations.py decides about retrying. Logs hold only
+HTTP status codes and Discord's numeric error codes, never the token or URLs with it.
+`python Discord_Notifier.py --test` sends a test DM (and pushes the same text to the phone).
 '''
 
 API_BASE = "https://discord.com/api/v10"
@@ -33,8 +40,9 @@ API_BASE = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (https://localhost, 1.0)"
 TOKEN_KEY = "bot_token"
 FRIEND_KEY = "friend_snowflake_id"
-MESSAGE_KEY = "message"
-MAX_MESSAGE_LENGTH = 2000  # Discord's limit per message
+LEGACY_MESSAGE_KEY = "message"
+MAX_MESSAGE_LENGTH = 2000  # Discord's limit per message; longer text goes out as several messages
+TEST_MESSAGE = "this is a test message sent during bug fixes"
 
 # Discord's numeric error codes worth explaining in the log (their text never includes the token)
 ERROR_HINTS = {
@@ -59,10 +67,11 @@ def _read_info_file():
     return values
 
 
-def load_friend_message():
-    """The `message=` text from the info file (\\n turned into line breaks), or None if there isn't one."""
+def load_section_message(key, fallback_key=None):
+    """Your words for one kind of violation (\\n turned into line breaks), or None if there aren't any."""
     values = _read_info_file() or {}
-    text = values.get(MESSAGE_KEY, "").replace("\\n", "\n").strip()
+    text = values.get(key, "") or (values.get(fallback_key, "") if fallback_key else "")
+    text = text.replace("\\n", "\n").strip()
     return text or None
 
 
@@ -109,38 +118,30 @@ def _describe_http_error(e):
     return f"{text} ({hint})" if hint else text
 
 
-def _send(text):
-    """One try at DMing the friend: (True, "") or (False, why). Never raises; `why` holds nothing secret."""
+def send_message(text):
+    """DM the friend `text` (several messages if it's over Discord's limit). Returns (ok, why): why is ""
+    on success, otherwise a reason with nothing secret in it. Never raises; blocks for the network."""
     config = load_discord_config()
     if config is None:
         return False, "the Discord info file is missing or incomplete"
     token = config[TOKEN_KEY]
-    if len(text) > MAX_MESSAGE_LENGTH:
-        text = text[:MAX_MESSAGE_LENGTH - 1] + "…"
     try:
         channel = _post(token, "/users/@me/channels", {"recipient_id": config[FRIEND_KEY]})
         channel_id = channel.get("id")
         if not channel_id:
             return False, "Discord didn't open a DM channel"
-        _post(token, f"/channels/{channel_id}/messages", {"content": text})
+        for piece in split_text(text, MAX_MESSAGE_LENGTH):
+            _post(token, f"/channels/{channel_id}/messages", {"content": piece})
     except urllib.error.HTTPError as e:
-        return False, _describe_http_error(e)
+        why = _describe_http_error(e)
     except (urllib.error.URLError, OSError, ValueError) as e:
         # only the exception type: never anything that could carry the token
-        return False, f"{type(e).__name__} (offline?)"
-    return True, ""
-
-
-def send_message(text):
-    """DM the friend once, then push the outcome to the phone. Returns True if Discord accepted it.
-    Never raises, never logs secrets. Blocks for the network (callers run it off the main loop)."""
-    ok, why = _send(text)
-    log("friend alert sent on Discord" if ok else f"friend alert not sent: {why}")
-    # the status only, never the message: Pushover isn't where the friend alert's text belongs
-    send_push_notification("Work goal alert: your friend's Discord message was sent." if ok else
-                           f"Work goal alert FAILED, your friend was not messaged: {why}. "
-                           "Check activity_tracker.log.")
-    return ok
+        why = f"{type(e).__name__} (offline?)"
+    else:
+        log("Discord message to the friend sent")
+        return True, ""
+    log(f"Discord message to the friend not sent: {why}")
+    return False, why
 
 
 if __name__ == "__main__":
@@ -150,6 +151,8 @@ if __name__ == "__main__":
     if not is_configured():
         print(f"not configured: {DISCORD_INFO_PATH} is missing, or bot_token / friend_snowflake_id is empty")
         sys.exit(1)
-    ok = send_message("Test message from my activity tracker's work goal alerts. You can ignore this one.")
-    print("sent" if ok else "failed -- the reason is in activity_tracker.log")
+    ok, why = send_message(TEST_MESSAGE)
+    send_push_notification(f"Your friend was just messaged on Discord:\n\n{TEST_MESSAGE}" if ok else
+                           f"Test Discord message FAILED: {why}")
+    print("sent" if ok else f"failed: {why}")
     sys.exit(0 if ok else 1)

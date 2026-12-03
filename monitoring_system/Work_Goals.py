@@ -1,89 +1,60 @@
-import json
 import os
 import re
-import tempfile
-import threading
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 
-import Discord_Notifier
+import Violations
 from App_Log import log
 from Config import (
-    BAD_DAY_WINDOW_DAYS,
-    BAD_DAYS_BEFORE_ALERT,
+    DAY_JUDGE_DELAY_SECONDS,
+    FREE_PASS_COOLDOWN_DAYS,
+    LONG_WORK_DAY_HOURS,
+    LONG_WORK_DAY_WINDOW_DAYS,
     WORK_GOAL_DEADLINE_HOUR,
     WORK_GOAL_MAX_HOURS,
     WORK_GOAL_MIN_HOURS,
     WORK_MODE_DIR,
 )
+from Json_Files import locked, read_json, write_json
 from Work_Mode import worked_seconds_by_day
 
 '''
-daily work goals (hours of work mode time per day) and the friend alerts behind them.
+daily work goals (hours of work mode time per day), library days, and the free day pass.
 
 Rules (enforced here, not just in the GUI):
-  - a goal is at least WORK_GOAL_MIN_HOURS (and at most WORK_GOAL_MAX_HOURS, against typos)
-  - today's goal must be set before WORK_GOAL_DEADLINE_HOUR:00 and can't be changed once set
-  - tomorrow's goal can be set and changed until midnight, when it becomes today's (and locks)
-  - no other day can be set
-A day ends at midnight. A finished day is MET (work mode time >= goal), MISSED, or NO_GOAL. Missed and
-no-goal days are both "bad" -- a day the PC stayed off counts as bad too (no goal, or 0 time).
+  - every day needs a goal of at least WORK_GOAL_MIN_HOURS (3h; at most WORK_GOAL_MAX_HOURS, against typos)
+  - today's goal must be set before WORK_GOAL_DEADLINE_HOUR:00 (3 PM) and can't be changed once set;
+    tomorrow's can be set and changed until midnight, when it becomes today's (and locks)
+  - every finished day has to meet its goal. A missed goal or a day with no goal is a violation: it goes in
+    the friend's next report (Violations.py). A day the PC stayed off counts too (no goal, or 0 time).
+  - every rolling LONG_WORK_DAY_WINDOW_DAYS (7) days need at least one day with LONG_WORK_DAY_HOURS (5h) of
+    work mode time. Judged for every finished day once 7 days have been tracked, so while it's broken it's a
+    violation every day until a 5-hour day happens.
+  - library days (see Library.py for the photo): today can be made a library day before 3 PM, and then can't
+    be undone; tomorrow can be switched on and off until midnight.
+  - free pass: one day off, usable again FREE_PASS_COOLDOWN_DAYS (14) days after the last use, only for today
+    (any time before midnight, never for a day that's over). That day's work goal and library day aren't
+    judged. It doesn't count as a 5-hour day or a library visit.
+Days are judged from Violations.tracking_start() on, DAY_JUDGE_DELAY_SECONDS after midnight (work mode's
+midnight save happens first).
 
-Friend alerts: a finished day is alert-worthy when it's bad and it makes BAD_DAYS_BEFORE_ALERT or more
-bad days in the BAD_DAY_WINDOW_DAYS days ending on it (a rolling window). So the 2nd bad day in any 7
-messages the friend on Discord (Discord_Notifier.py), the 3rd another, and so on.
-Hard limit: at most one message a day, and nothing is ever queued. If several alert-worthy days are
-judged at once (the PC was off for a few days), one message covers the latest; if the send fails
-(offline, Discord info file not filled in) it's logged and dropped, never retried later.
-
-Days are judged from the first full day after this first ran ("tracking_start"), so install day
-(when it may already be past 3 PM) doesn't count against you. Deleting work_goal_alerts.json restarts
-that count from tomorrow.
-
-Files (data/work_mode/, gitignored):
-  work_goals.json        {"YYYY-MM-DD": {"seconds": int, "set_at": iso}}  -- written by the GUI
-  work_goal_alerts.json  {"tracking_start", "last_evaluated", "alerted_days",
-                          "last_alert": {"on": date sent, "about": day, "sent": bool}}  -- written by the tracker
+Files (data/work_mode/, gitignored; written by the GUI):
+  work_goals.json   {"YYYY-MM-DD": {"seconds": int, "set_at": iso, "library": bool, "library_set_at": iso}}
+                    (a day can have only the library part)
+  free_passes.json  {"used": [{"day": "YYYY-MM-DD", "used_at": iso}]}
 '''
 
 GOALS_PATH = os.path.join(WORK_MODE_DIR, "work_goals.json")
-ALERTS_PATH = os.path.join(WORK_MODE_DIR, "work_goal_alerts.json")
+PASSES_PATH = os.path.join(WORK_MODE_DIR, "free_passes.json")
 
 MET = "met"
 MISSED = "missed"
 NO_GOAL = "no goal set"
+FREE_PASS = "free pass"
 IN_PROGRESS = "in progress"
 NOT_TRACKED = "before tracking started"
 UPCOMING = "upcoming"
 BAD_RESULTS = (MISSED, NO_GOAL)
-
-_lock = threading.Lock()
-
-
-def _read_json(path, default):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return default
-    except (OSError, ValueError):
-        log(f"WARNING: {os.path.basename(path)} is unreadable; treating it as empty.")
-        return default
-    return data if isinstance(data, type(default)) else default
-
-
-def _write_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(data, out, indent=2)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
+JUDGE_LOOKBACK_DAYS = 60  # days further back than this are never judged again
 
 
 def format_hm(seconds):
@@ -92,11 +63,19 @@ def format_hm(seconds):
     return f"{minutes // 60}h {minutes % 60:02d}m"
 
 
+def day_label(d):
+    return f"{d:%a} {d.month}/{d.day}"
+
+
+def hour_label(hour, minute=0):
+    return f"{hour % 12 or 12}:{minute:02d} {'AM' if hour < 12 else 'PM'}"
+
+
 def parse_hours(text):
     """'3', '2.5', '2:30', '2h30m', '2h', '90m' -> hours as a float. Raises ValueError."""
     text = text.strip().lower().replace(" ", "")
     if not text:
-        raise ValueError("Type a number of hours, like 3 or 2.5 or 2:30.")
+        raise ValueError("Type a number of hours, like 3 or 3.5 or 3:30.")
     match = re.fullmatch(r"(\d+):(\d{1,2})", text)
     if match:
         return int(match.group(1)) + int(match.group(2)) / 60
@@ -106,18 +85,49 @@ def parse_hours(text):
     try:
         return float(text)
     except ValueError:
-        raise ValueError(f"Couldn't read {text!r} as hours. Use something like 3, 2.5, 2:30 or 2h30m.") from None
+        raise ValueError(f"Couldn't read {text!r} as hours. Use something like 3, 3.5, 3:30 or 3h30m.") from None
+
+
+# ── goals + library days ──
+
+def _parse_time(text):
+    try:
+        return datetime.fromisoformat(text) if text else None
+    except (TypeError, ValueError):
+        return None
+
+
+def load_plans():
+    """{date: {"seconds": int or None, "set_at": datetime or None, "library": bool, "library_set_at": datetime or None}}"""
+    plans = {}
+    for day, entry in read_json(GOALS_PATH, {}).items():
+        try:
+            d = date.fromisoformat(day)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        try:
+            seconds = int(entry["seconds"]) if entry.get("seconds") is not None else None
+        except (TypeError, ValueError):
+            seconds = None
+        plans[d] = {
+            "seconds": seconds,
+            "set_at": _parse_time(entry.get("set_at")),
+            "library": bool(entry.get("library")),
+            "library_set_at": _parse_time(entry.get("library_set_at")),
+        }
+    return plans
 
 
 def load_goals():
-    """{date: goal seconds}"""
-    goals = {}
-    for day, entry in _read_json(GOALS_PATH, {}).items():
-        try:
-            goals[date.fromisoformat(day)] = int(entry["seconds"])
-        except (KeyError, TypeError, ValueError):
-            continue
-    return goals
+    """{date: goal seconds} for days that have a goal."""
+    return {d: p["seconds"] for d, p in load_plans().items() if p["seconds"] is not None}
+
+
+def library_days():
+    """{date: when it was made a library day} for every library day."""
+    return {d: p["library_set_at"] for d, p in load_plans().items() if p["library"]}
 
 
 def deadline_passed(now):
@@ -131,7 +141,7 @@ def can_set_goal(day, now):
         if today in load_goals():
             return False, "Today's goal is already set, and it can't be changed."
         if deadline_passed(now):
-            return False, f"Today's goal had to be set before {_hour_label(WORK_GOAL_DEADLINE_HOUR)}."
+            return False, f"Today's goal had to be set before {hour_label(WORK_GOAL_DEADLINE_HOUR)}."
         return True, ""
     if day == today + timedelta(days=1):
         return True, ""
@@ -142,45 +152,102 @@ def set_goal(day, hours, now=None):
     """Set day's goal to `hours`, following the rules above. Raises ValueError with a readable reason."""
     now = now or datetime.now()
     if hours < WORK_GOAL_MIN_HOURS:
-        raise ValueError(f"A work goal has to be at least {WORK_GOAL_MIN_HOURS} hour{'s' if WORK_GOAL_MIN_HOURS != 1 else ''}.")
+        raise ValueError(f"A work goal has to be at least {WORK_GOAL_MIN_HOURS} hours.")
     if hours > WORK_GOAL_MAX_HOURS:
         raise ValueError(f"A work goal can be at most {WORK_GOAL_MAX_HOURS} hours.")
-    with _lock:
+    with locked(GOALS_PATH):
         allowed, reason = can_set_goal(day, now)
         if not allowed:
             raise ValueError(reason)
-        raw = _read_json(GOALS_PATH, {})
-        raw[day.isoformat()] = {"seconds": round(hours * 3600), "set_at": now.isoformat(timespec="seconds")}
-        _write_json(GOALS_PATH, raw)
+        raw = read_json(GOALS_PATH, {})
+        entry = raw.get(day.isoformat()) if isinstance(raw.get(day.isoformat()), dict) else {}
+        entry.update({"seconds": round(hours * 3600), "set_at": now.isoformat(timespec="seconds")})
+        raw[day.isoformat()] = entry
+        write_json(GOALS_PATH, raw)
 
 
-def _hour_label(hour):
-    return f"{hour % 12 or 12}:00 {'AM' if hour < 12 else 'PM'}"
+def can_set_library(day, on, now):
+    """(allowed, reason it isn't) for switching day's library flag to `on`."""
+    today = now.date()
+    is_library = day in library_days()
+    if day == today:
+        if is_library:
+            return False, "Today is already a library day, and that can't be undone."
+        if not on:
+            return False, "Today isn't a library day."
+        if deadline_passed(now):
+            return False, f"Today could only be made a library day before {hour_label(WORK_GOAL_DEADLINE_HOUR)}."
+        return True, ""
+    if day == today + timedelta(days=1):
+        return True, ""
+    return False, "Only today and tomorrow can be made library days."
 
 
-def rules_text():
-    return (f"Goals are at least {WORK_GOAL_MIN_HOURS}h of work mode time. Today's goal must be set before "
-            f"{_hour_label(WORK_GOAL_DEADLINE_HOUR)} and can't be changed after; tomorrow's can be changed until "
-            f"midnight. Missing a goal or not setting one is a bad day: {BAD_DAYS_BEFORE_ALERT} or more bad days in "
-            f"any {BAD_DAY_WINDOW_DAYS} messages your friend on Discord, once per bad day (at most one message a day).")
+def set_library_day(day, on, now=None):
+    """Make `day` a library day (on=True) or not. Raises ValueError with a readable reason."""
+    now = now or datetime.now()
+    with locked(GOALS_PATH):
+        allowed, reason = can_set_library(day, on, now)
+        if not allowed:
+            raise ValueError(reason)
+        raw = read_json(GOALS_PATH, {})
+        entry = raw.get(day.isoformat()) if isinstance(raw.get(day.isoformat()), dict) else {}
+        entry["library"] = bool(on)
+        entry["library_set_at"] = now.isoformat(timespec="seconds") if on else None
+        raw[day.isoformat()] = entry
+        write_json(GOALS_PATH, raw)
+    log(f"library day {'set' if on else 'removed'} for {day.isoformat()}")
 
 
-def load_alert_state():
-    return _read_json(ALERTS_PATH, {})
+# ── free pass ──
+
+def free_pass_days():
+    days = set()
+    for entry in read_json(PASSES_PATH, {}).get("used", []):
+        try:
+            days.add(date.fromisoformat(entry["day"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return days
 
 
-def tracking_start():
-    text = load_alert_state().get("tracking_start")
-    try:
-        return date.fromisoformat(text) if text else None
-    except ValueError:
-        return None
+def free_pass_status(today):
+    """(available today?, the first day it's available again or None, the last day it was used or None)."""
+    used = free_pass_days()
+    last = max(used) if used else None
+    if today in used:
+        return False, last + timedelta(days=FREE_PASS_COOLDOWN_DAYS), last
+    if last is None:
+        return True, None, None
+    next_day = last + timedelta(days=FREE_PASS_COOLDOWN_DAYS)
+    return today >= next_day, (None if today >= next_day else next_day), last
 
 
-def day_result(day, goals, worked, today, start=None):
-    """MET / MISSED / NO_GOAL for a finished day; IN_PROGRESS today; UPCOMING after; NOT_TRACKED before start."""
+def use_free_pass(now=None):
+    """Use the free pass for today. Raises ValueError if it isn't available."""
+    now = now or datetime.now()
+    today = now.date()
+    with locked(PASSES_PATH):
+        available, next_day, last = free_pass_status(today)
+        if not available:
+            if today in free_pass_days():
+                raise ValueError("Today already has the free pass.")
+            raise ValueError(f"The free pass was last used {day_label(last)}; it's available again {day_label(next_day)}.")
+        raw = read_json(PASSES_PATH, {})
+        raw.setdefault("used", []).append({"day": today.isoformat(), "used_at": now.isoformat(timespec="seconds")})
+        write_json(PASSES_PATH, raw)
+    log(f"free pass used for {today.isoformat()}")
+
+
+# ── judging ──
+
+def day_result(day, goals, worked, today, start=None, passes=()):
+    """MET / MISSED / NO_GOAL / FREE_PASS for a finished day; IN_PROGRESS today; UPCOMING after; NOT_TRACKED
+    before start."""
     if day > today:
         return UPCOMING
+    if day in passes:
+        return FREE_PASS
     if day == today:
         return IN_PROGRESS
     if start is None or day < start:
@@ -191,114 +258,65 @@ def day_result(day, goals, worked, today, start=None):
     return MET if worked.get(day, 0.0) >= goal else MISSED
 
 
-def bad_days_in_window(end_day, goals, worked, today, start):
-    """The bad finished days in the BAD_DAY_WINDOW_DAYS days ending on end_day, oldest first."""
-    days = [end_day - timedelta(days=i) for i in range(BAD_DAY_WINDOW_DAYS - 1, -1, -1)]
-    return [d for d in days if day_result(d, goals, worked, today, start) in BAD_RESULTS]
+def is_long_day(day, worked):
+    return worked.get(day, 0.0) >= LONG_WORK_DAY_HOURS * 3600
 
 
-def _describe(day, goals, worked):
-    label = f"{day:%a} {day.month}/{day.day}"
-    goal = goals.get(day)
-    if goal is None:
-        return f"{label}: no work goal set"
-    return f"{label}: missed the goal ({format_hm(worked.get(day, 0.0))} of {format_hm(goal)})"
+def long_day_status(today, worked, start):
+    """(the last day with LONG_WORK_DAY_HOURS of work up to today or None, the last day the next one may
+    happen on without breaking the rolling rule or None if nothing's tracked yet)."""
+    last = None
+    for i in range(0, 120):
+        d = today - timedelta(days=i)
+        if start is not None and d < start:
+            break
+        if is_long_day(d, worked):
+            last = d
+            break
+    if last is not None:
+        return last, last + timedelta(days=LONG_WORK_DAY_WINDOW_DAYS)
+    if start is None:
+        return None, None
+    return None, start + timedelta(days=LONG_WORK_DAY_WINDOW_DAYS - 1)
 
 
-def _alert_body(day, bad_days, goals, worked):
-    # your own words from the Discord info file go first; the generic line is only a fallback
-    intro = Discord_Notifier.load_friend_message() or "This is an automatic message from my activity tracker."
-    lines = [
-        intro,
-        "",
-        f"{day:%A, %B} {day.day}: {_describe(day, goals, worked).split(': ', 1)[1]}.",
-        "",
-        f"That's {len(bad_days)} bad days in the last {BAD_DAY_WINDOW_DAYS} days:",
-        *[f"  - {_describe(d, goals, worked)}" for d in bad_days],
-        "",
-        f"A bad day is a missed work goal or a day with no goal set. I'm allowed {BAD_DAYS_BEFORE_ALERT - 1} per "
-        f"{BAD_DAY_WINDOW_DAYS} days; every one past that sends you this message (at most one a day).",
-    ]
-    return "\n".join(lines)
+def judge(now=None, worked=None):
+    """Record the violations of every finished, not-yet-judged day: a missed / unset goal, and a broken
+    rolling 5-hour-day rule. Repeats are no-ops (each violation has a key). Called by the tracker."""
+    now = now or datetime.now()
+    start = Violations.tracking_start(now, create=True)
+    worked = worked if worked is not None else worked_seconds_by_day()
+    goals, passes = load_goals(), free_pass_days()
+    # the newest day that's over, with the midnight delay
+    last_finished = (now - timedelta(seconds=DAY_JUDGE_DELAY_SECONDS)).date() - timedelta(days=1)
+    day = max(start, now.date() - timedelta(days=JUDGE_LOOKBACK_DAYS))
+    while day <= last_finished:
+        midnight_after = datetime.combine(day + timedelta(days=1), dtime.min)
+        result = day_result(day, goals, worked, now.date(), start, passes)
+        if result in BAD_RESULTS:
+            if result == NO_GOAL:
+                text = f"{day_label(day)}: I didn't set a work goal"
+            else:
+                text = (f"{day_label(day)}: I missed my work goal "
+                        f"({format_hm(worked.get(day, 0.0))} of {format_hm(goals[day])} done)")
+            Violations.record(Violations.WORK, f"work-goal-{day.isoformat()}", text, midnight_after, day=day,
+                              excusable_by_pass=True, now=now)
+        window_start = day - timedelta(days=LONG_WORK_DAY_WINDOW_DAYS - 1)
+        if window_start >= start:
+            window = [window_start + timedelta(days=i) for i in range(LONG_WORK_DAY_WINDOW_DAYS)]
+            if not any(is_long_day(d, worked) for d in window):
+                most = max(worked.get(d, 0.0) for d in window)
+                text = (f"{day_label(day)}: no {LONG_WORK_DAY_HOURS}-hour work day in the {LONG_WORK_DAY_WINDOW_DAYS} "
+                        f"days {day_label(window_start)} to {day_label(day)} (the most was {format_hm(most)})")
+                Violations.record(Violations.WORK, f"long-day-{day.isoformat()}", text, midnight_after, day=day,
+                                  now=now)
+        day += timedelta(days=1)
 
 
-def last_alert():
-    """{"on": date it was sent/tried, "about": the bad day, "sent": bool} or None."""
-    entry = load_alert_state().get("last_alert")
-    return entry if isinstance(entry, dict) else None
-
-
-def evaluate(today=None, send=None):
-    """Judge every newly finished day; if any is alert-worthy and no alert went out today, message the
-    friend once about the latest one. Safe to call any time (the tracker calls it at start, at midnight,
-    and periodically). Returns the day the message was about, or None. `send` replaces
-    Discord_Notifier.send_message (tests)."""
-    today = today or date.today()
-    send = send or Discord_Notifier.send_message
-    with _lock:
-        state = load_alert_state()
-        try:
-            start = date.fromisoformat(state["tracking_start"])
-        except (KeyError, TypeError, ValueError):
-            start = today + timedelta(days=1)
-            _write_json(ALERTS_PATH, {"tracking_start": start.isoformat(), "last_evaluated": today.isoformat(),
-                                      "alerted_days": []})
-            log(f"work goals: friend alerts count days from {start.isoformat()} on")
-            return None
-        try:
-            last = date.fromisoformat(state.get("last_evaluated", ""))
-        except ValueError:
-            last = start - timedelta(days=1)
-        day = max(last + timedelta(days=1), start)
-        if day >= today:
-            return None
-        goals, worked = load_goals(), worked_seconds_by_day()
-        alerted = set(state.get("alerted_days", []))
-        worthy = []
-        while day < today:
-            if day_result(day, goals, worked, today, start) in BAD_RESULTS and day.isoformat() not in alerted:
-                if len(bad_days_in_window(day, goals, worked, today, start)) >= BAD_DAYS_BEFORE_ALERT:
-                    worthy.append(day)
-            day += timedelta(days=1)
-        state["last_evaluated"] = (today - timedelta(days=1)).isoformat()
-        # every alert-worthy day is used up now, whether or not a message goes out: nothing waits for later
-        alerted.update(d.isoformat() for d in worthy)
-        state["alerted_days"] = sorted(alerted)[-90:]
-        previous = state.get("last_alert") if isinstance(state.get("last_alert"), dict) else {}
-        about = worthy[-1] if worthy and previous.get("on") != today.isoformat() else None
-        if worthy and about is None:
-            log("work goals: a friend alert already went out today, so this one is skipped")
-        if about is not None:
-            body = _alert_body(about, bad_days_in_window(about, goals, worked, today, start), goals, worked)
-            # recorded before sending, so a crash mid-send can't lead to a second message today
-            state["last_alert"] = {"on": today.isoformat(), "about": about.isoformat(), "sent": False}
-        _write_json(ALERTS_PATH, state)
-    if about is None:
-        return None
-    sent = send(body)  # outside the lock: the network can take a while
-    with _lock:
-        state = load_alert_state()
-        if isinstance(state.get("last_alert"), dict) and state["last_alert"].get("on") == today.isoformat():
-            state["last_alert"]["sent"] = bool(sent)
-            _write_json(ALERTS_PATH, state)
-    return about
-
-
-class GoalChecker:
-    """Runs evaluate() (which may message the friend) on a background thread, so a slow network never
-    stalls the tracker loop. run() is a no-op while the previous run is still going."""
-
-    def __init__(self):
-        self._running = threading.Lock()
-
-    def run(self):
-        if self._running.acquire(blocking=False):
-            threading.Thread(target=self._work, name="work-goals", daemon=True).start()
-
-    def _work(self):
-        try:
-            evaluate()
-        except Exception as e:
-            log(f"WARNING: work goal check failed: {type(e).__name__}: {e}")
-        finally:
-            self._running.release()
+def rules_text():
+    return (f"Every day needs a work goal of at least {WORK_GOAL_MIN_HOURS}h of work mode time, and every goal has to "
+            f"be met. Today's goal must be set before {hour_label(WORK_GOAL_DEADLINE_HOUR)} and can't be changed "
+            f"after; tomorrow's can be changed until midnight. Every {LONG_WORK_DAY_WINDOW_DAYS} days in a row need "
+            f"one {LONG_WORK_DAY_HOURS}-hour day. A missed goal, a day with no goal, or no {LONG_WORK_DAY_HOURS}-hour "
+            f"day goes in your friend's 9 AM report. One free pass every {FREE_PASS_COOLDOWN_DAYS} days excuses "
+            f"today's goal and library day (it isn't a {LONG_WORK_DAY_HOURS}-hour day or a library visit).")

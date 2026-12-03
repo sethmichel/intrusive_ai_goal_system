@@ -35,8 +35,13 @@ DAILY_LOGS_DIR = os.path.join(DATA_DIR, "daily_activity_logs")
 SUMMARY_DIR = os.path.join(DATA_DIR, "monthly_summaries")
 # display names + categories for raw process names, applied only when the GUI reads summaries
 CATEGORIZING_ITEMS_PATH = os.path.join(DATA_DIR, "Categorizing_Items.json")
-# work mode state, session/segment logs, work goals + friend-alert state (see Work_Mode.py, Work_Goals.py)
+# work mode state, session/segment logs, work goals, library days + free passes (Work_Mode.py, Work_Goals.py)
 WORK_MODE_DIR = os.path.join(DATA_DIR, "work_mode")
+# violations waiting for the friend's 9 AM report, run records (kill detection), update windows
+# (Violations.py, Run_Guard.py, Update_Window.py)
+ACCOUNTABILITY_DIR = os.path.join(DATA_DIR, "accountability")
+# library photo submissions + a copy of every photo sent (Library.py)
+LIBRARY_DIR = os.path.join(DATA_DIR, "library")
 # the one log file for the whole program (tray, tracker, GUI), at the repo root -- see App_Log.py
 LOG_PATH = (os.path.join(_DATA_OVERRIDE, "activity_tracker.log") if _DATA_OVERRIDE
             else os.path.join(REPO_DIR, "activity_tracker.log"))
@@ -56,8 +61,13 @@ PUSH_SECRETS_PATH = os.path.join(SECRETS_DIR, "Push_Notification_SECRETS.txt")
 BLOCKED_CONTENT_PATH = os.path.join(SECRETS_DIR, "activity_tracker_blocked_content_SECRETS.json")
 # what work mode allows (see Work_Allow_List.py for the format); also personal, so it lives here too
 WORK_ALLOW_LIST_PATH = os.path.join(SECRETS_DIR, "activity_tracker_work_mode_allow_list_SECRETS.json")
-# Discord bot token + the friend's user id for missed-work-goal messages, see Discord_Notifier.py
+# Discord bot token, the friend's user id and your own words for each kind of violation, see Discord_Notifier.py
 DISCORD_INFO_PATH = os.path.join(SECRETS_DIR, "activity_tracker_discord_info_SECRETS.txt")
+# long-term goals and their subgoals: names, dates, everything (Long_Term_Goals.py). Goals are secret like API
+# keys: code and docs only ever say goal 1 / subgoal, never what they are about
+GOALS_SECRETS_PATH = os.path.join(SECRETS_DIR, "activity_tracker_goals_SECRETS.json")
+# the Claude API key (just the key on one line), used to check library photos and subgoal proof (Claude_Vision.py)
+CLAUDE_API_KEY_PATH = os.path.join(SECRETS_DIR, "claude_api_key_SECRETS.txt")
 
 # ── blocked-content push notifications (Push_Notifier.py) ──
 BLOCKED_CATEGORY = "Blocked Content"  # top-level key in the blocked-content file, and its category name in the GUI
@@ -71,7 +81,7 @@ BLOCKED_MIN_GAP_SECONDS = 30  # never notify more often than this (stops tab-fli
 # When True: a browser whose extension isn't reporting (removed, disabled, not allowed in private
 # windows, or Firefox & co.) is closed and you get a push. (The tray icon has no right-click menu either way.)
 # When False those tamper checks only log + beep. The 1-minute restart task is separate: it's only
-# installed by `computer_app/install_startup.ps1 -Lockdown`. See WORK_MODE.md "Turning on lockdown".
+# installed by `computer_app/install_startup.ps1 -Lockdown`. See design_docs/v1.5_how_work_mode_works.md "Turning on lockdown".
 LOCKDOWN_ENABLED = False
 EXTENSION_SILENT_SECONDS = 90  # a browser in front with no extension report for this long = tampering
 EXTENSION_GRACE_SECONDS = 20  # ...but only after it's been in front this long (browser just started)
@@ -123,11 +133,47 @@ CAMERA_BLACK_BRIGHTEST = 40  # 99th-percentile brightness (0-255)
 CAMERA_FIX_SECONDS = 300  # camera unplugged / covered during work mode: this long to fix it...
 CAMERA_RECHECK_SECONDS = 30  # ...checking again this often, then work mode ends
 
-# ── work goals + friend alerts (Work_Goals.py, Discord_Notifier.py) ──
-WORK_GOAL_MIN_HOURS = 1
+# ── work goals (Work_Goals.py): every day needs a goal, and every goal has to be met ──
+WORK_GOAL_MIN_HOURS = 3
 WORK_GOAL_MAX_HOURS = 16
-WORK_GOAL_DEADLINE_HOUR = 15  # today's goal has to be set before 3:00 PM
-BAD_DAY_WINDOW_DAYS = 7  # rolling window, not calendar weeks
-BAD_DAYS_BEFORE_ALERT = 2  # the 2nd bad day in the window messages the friend, and every bad day after
-# friend alerts are never queued: at most one message a day, tried once; a failed send is dropped (logged)
-GOAL_CHECK_SECONDS = 1800  # finished days are judged at start, at midnight, and this often
+WORK_GOAL_DEADLINE_HOUR = 15  # today's goal (and today's library day) has to be set before 3:00 PM
+LONG_WORK_DAY_HOURS = 5  # every rolling 7 days needs at least one day with this much work mode time...
+LONG_WORK_DAY_WINDOW_DAYS = 7  # ...in this many days (a rolling window, not calendar weeks)
+FREE_PASS_COOLDOWN_DAYS = 14  # one free day pass, usable again this many days after the last one
+DAY_JUDGE_DELAY_SECONDS = 300  # a finished day is judged this long after midnight (work mode's midnight save first)
+
+# ── library visits (Library.py) ──
+LIBRARY_VISITS_PER_WEEK = 1  # approved library photos needed in every rolling LIBRARY_WINDOW_DAYS days
+LIBRARY_WINDOW_DAYS = 7
+LIBRARY_REQUEST_HOUR, LIBRARY_REQUEST_MINUTE = 9, 30  # on a library day the photo is asked for at 9:30 AM...
+LIBRARY_SUBMIT_HOURS = 4  # ...(or when the day is made a library day, if later) and is due this many hours after
+LIBRARY_REMINDER_MINUTES = 60  # a second reminder this long before it's due
+
+# ── long-term goals (Long_Term_Goals.py) ──
+SUBGOAL_MAX_DAYS = 4  # a subgoal's due date is at most this many days after the day it's set
+NEXT_SUBGOAL_HOURS = 24  # after a subgoal is done, the next one has to be set within this long
+SUBGOAL_REMINDER_SECONDS = 3 * 3600  # while no subgoal is set, the tracker reminds you this often
+
+# ── Claude (Claude_Vision.py): checks library photos and subgoal proof images ──
+CLAUDE_MODEL = "claude-sonnet-5-5"
+VISION_RETRY_SECONDS = 1800  # a photo that couldn't be checked (API down, offline) is retried this often
+
+# ── friend reports (Violations.py, Discord_Notifier.py) ──
+# Every violation is pushed to your phone when it happens. Your friend gets one Discord message a day, at
+# DIGEST_HOUR (or the first moment after it that the tracker runs), with every violation due by then.
+DIGEST_HOUR = 9
+DIGEST_RETRY_SECONDS = 1800  # a report that didn't go through (offline) is retried this often
+ACCOUNTABILITY_CHECK_SECONDS = 60  # deadlines, finished days and the 9 AM report are checked this often
+
+# ── kill detection (Run_Guard.py, Event_Log.py) ──
+# The tracker stopping outside an update window is a violation, unless it crashed or the PC went down with it
+# (shut down, signed out, lost power). Windows' event log shows whether the PC kept running without it.
+HEARTBEAT_SECONDS = 30  # how often the tracker writes "still alive"
+KILL_GRACE_SECONDS = 300  # PC activity this long after the tracker's last sign of life still counts as "went down with it"
+BOOT_EVENT_MARGIN_SECONDS = 180  # events this close before a boot belong to the boot, not to the PC being used
+STARTUP_GRACE_SECONDS = 600  # after the PC went down: signed in this long without the tracker running = a violation
+
+# ── update window (Update_Window.py): `python UPDATE_WINDOW.py start` ──
+UPDATE_WINDOW_HOURS = 2  # quitting / restarting the tracker is allowed for this long (code updates, bug fixes)
+UPDATE_WINDOW_HISTORY_IN_REPORT = 3  # the friend's report lists this many earlier windows
+UPDATE_WINDOW_TELLS_FRIEND = True  # opening one is put in the friend's next report

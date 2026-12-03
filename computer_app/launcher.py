@@ -1,6 +1,5 @@
 import ctypes
 import os
-import subprocess
 import sys
 import threading
 import traceback
@@ -14,17 +13,20 @@ Tray: left-click opens the GUI (gui/app.py via RUN_GUI.py). There is no right-cl
 the icon only shows it's running. The GUI is its own process, so closing its window only ends the GUI --
 the tracker and tray keep running. The only way to stop monitoring is ending ActivityTracker.exe in
 Task Manager (a running work mode session resumes at the next start, credited up to its last save).
-The GUI refuses to open a second window and focuses the existing one instead, so clicking the tray
+Outside an update window (`python UPDATE_WINDOW.py start`) that's a violation for the friend's report;
+see monitoring_system/Run_Guard.py. The GUI refuses to open a second window and focuses the existing one instead, so clicking the tray
 icon repeatedly never stacks windows.
 
 Start menu: install_startup.ps1 also adds an "Activity Tracker" Start menu shortcut (searchable)
 that runs this with --open: starts the tray if it isn't running, and opens the GUI either way.
 
 --watchdog: what the lockdown scheduled task runs every minute. Starts the tray if it isn't running;
-if it is, exits silently (no GUI).
+if it is, exits silently (no GUI). It also leaves it off while an update window is open, so a rebuild
+isn't fought.
 
-Crashes: if the tracker thread or the tray dies, fatal_crash() logs the traceback, shows an
-error popup, and the process exits once the user clicks OK. Without lockdown nothing restarts it
+Crashes: if the tracker thread or the tray dies, fatal_crash() records the crash in the run record
+(crashes are forgiven, see Run_Guard.py), logs the traceback, shows an error popup, and the process
+exits once the user clicks OK. Without lockdown nothing restarts it
 until next logon; with the lockdown task it's back within a minute.
 
 Packaged as ActivityTracker.exe (build_exe.py), the exe runs this same file from the repo, so code
@@ -36,10 +38,8 @@ Manual run:  python launcher.py [--open | --watchdog]   (running it again while 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(BASE_DIR)
 MONITORING_DIR = os.path.join(REPO_DIR, "monitoring_system")
-RUN_GUI_PATH = os.path.join(REPO_DIR, "RUN_GUI.py")
 APP_NAME = "Activity Tracker"
 TRAY_LOCK_NAME = "ActivityTracker_Tray_SingleInstance"
-FROZEN = getattr(sys, "frozen", False)  # running as ActivityTracker.exe (see build_exe.py)
 
 MB_OK = 0x0
 MB_ICONERROR = 0x10
@@ -50,6 +50,7 @@ sys.path.insert(0, MONITORING_DIR)
 
 from App_Log import log, send_output_to_log
 from Config import LOG_PATH
+from Gui_Launcher import open_gui
 
 # under pythonw.exe stdout/stderr are None and any print() would crash the
 # tracker thread -- send everything to the shared log file instead
@@ -70,6 +71,11 @@ def fatal_crash(what, details="", headline=f"{APP_NAME} crashed and monitoring h
     the first popup is up) wait here instead of stacking popups; os._exit then takes it down too."""
     with _crash_lock:
         log(f"FATAL: {what}\n{details}")
+        try:
+            import Run_Guard
+            Run_Guard.record_exit(Run_Guard.CRASH, what)  # a no-op unless this process's tracker started a run
+        except Exception as e:
+            log(f"couldn't record the crash: {type(e).__name__}: {e}")
         if details.strip():
             what += "\n" + details.strip().splitlines()[-1]  # the exception line, e.g. "ValueError: ..."
         message_box(
@@ -92,13 +98,8 @@ def run_tracker():
                 "is closing. Monitoring continues in that copy.", headline=f"{APP_NAME} can't start its tracker.")
 
 
-def open_gui(icon=None, item=None):
-    if FROZEN:
-        subprocess.Popen([sys.executable, "--gui"], cwd=REPO_DIR)
-        return
-    pythonw = sys.executable.replace("python.exe", "pythonw.exe")
-    exe = pythonw if os.path.exists(pythonw) else sys.executable
-    subprocess.Popen([exe, RUN_GUI_PATH], cwd=REPO_DIR)
+def open_tray_gui(icon=None, item=None):
+    open_gui()
 
 
 def make_icon_image(size=64):
@@ -120,6 +121,10 @@ def write_icon_file(path):
 def main(open_on_start=False, watchdog=False):
     from Tracker import acquire_single_instance_lock
 
+    if watchdog:
+        from Update_Window import open_window
+        if open_window() is not None:
+            return  # an update window is open: the tracker may stay off until it ends
     tray_lock = acquire_single_instance_lock(TRAY_LOCK_NAME)
     if tray_lock is None:
         # already running in the tray: treat launching it again as "open the app" -- except from the
@@ -146,7 +151,7 @@ def main(open_on_start=False, watchdog=False):
 
     # pystray's "invisible menu with a default entry": left-click runs the default item (open the GUI),
     # and with no visible items there's no right-click menu at all -- so no Quit
-    menu = pystray.Menu(pystray.MenuItem("Open", open_gui, default=True, visible=False))
+    menu = pystray.Menu(pystray.MenuItem("Open", open_tray_gui, default=True, visible=False))
     icon = pystray.Icon("activity_tracker", make_icon_image(), f"{APP_NAME} (monitoring)", menu=menu)
     icon.run()
     # nothing ever stops the tray loop on purpose, so icon.run() returning means it broke

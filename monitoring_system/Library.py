@@ -1,0 +1,272 @@
+import os
+import shutil
+import uuid
+from datetime import date, datetime, time as dtime, timedelta
+
+import Claude_Vision
+import Photos
+import Violations
+from App_Log import log
+from Config import (
+    DAY_JUDGE_DELAY_SECONDS,
+    LIBRARY_DIR,
+    LIBRARY_REMINDER_MINUTES,
+    LIBRARY_REQUEST_HOUR,
+    LIBRARY_REQUEST_MINUTE,
+    LIBRARY_SUBMIT_HOURS,
+    LIBRARY_VISITS_PER_WEEK,
+    LIBRARY_WINDOW_DAYS,
+    VISION_RETRY_SECONDS,
+)
+from Json_Files import locked, read_json, write_json
+from Work_Goals import day_label, free_pass_days, hour_label, library_days
+
+'''
+library visits, proven with a photo taken at the library that Claude approves (Claude_Vision.py).
+
+  - Library days are set on the Work Goals screen (Work_Goals.set_library_day). On a library day the photo is
+    asked for at LIBRARY_REQUEST_HOUR:MINUTE (9:30 AM), or the moment the day is made a library day if that's
+    later, and it's due LIBRARY_SUBMIT_HOURS (4h) after that. The tracker pops up the request (with a
+    "Choose photo" button) and a reminder LIBRARY_REMINDER_MINUTES before it's due. No approved photo by then
+    is a violation (excused by that day's free pass).
+  - Every rolling LIBRARY_WINDOW_DAYS (7) days need LIBRARY_VISITS_PER_WEEK approved photos, on any days
+    (library day or not; one counts per day). Judged for every finished day once 7 days have been tracked,
+    so while it's broken it's a violation every day.
+  - A photo only counts for the day it's sent, and has to have been taken that day: its EXIF date is checked
+    before Claude sees it (only the date, not the time).
+  - Every photo sent is copied to data/library/photos/ first, as proof in case it's ever needed. If Claude
+    can't be reached (offline, overloaded), the submission stays "pending" and the tracker retries it every
+    VISION_RETRY_SECONDS; it still counts as sent at the time you sent it. A deadline with a pending photo
+    isn't judged until Claude has answered.
+
+The photo gets from the phone to the PC by hand (any folder); iPhone HEIC photos are fine (Photos.py).
+
+File (data/library/, gitignored):
+  library_log.json  {"submissions": [{"id", "day", "submitted_at", "photo", "taken", "status", "reason",
+                                      "checked_at", "tries"}]}   status: approved | rejected | pending
+'''
+
+LOG_PATH = os.path.join(LIBRARY_DIR, "library_log.json")
+PHOTOS_DIR = os.path.join(LIBRARY_DIR, "photos")
+
+APPROVED = "approved"
+REJECTED = "rejected"
+PENDING = "pending"
+JUDGE_LOOKBACK_DAYS = 60
+
+
+def _parse(text):
+    try:
+        return datetime.fromisoformat(text) if text else None
+    except (TypeError, ValueError):
+        return None
+
+
+def clock(moment):
+    return hour_label(moment.hour, moment.minute)
+
+
+def submissions():
+    return [s for s in read_json(LOG_PATH, {}).get("submissions", []) if isinstance(s, dict)]
+
+
+def approved_days():
+    days = set()
+    for s in submissions():
+        if s.get("status") == APPROVED:
+            try:
+                days.add(date.fromisoformat(s["day"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+    return days
+
+
+def schedule(day, library_set_at):
+    """(when the photo is asked for, when it's due) on library day `day`."""
+    request_at = datetime.combine(day, dtime(LIBRARY_REQUEST_HOUR, LIBRARY_REQUEST_MINUTE))
+    if library_set_at is not None and library_set_at > request_at:
+        request_at = library_set_at
+    return request_at, request_at + timedelta(hours=LIBRARY_SUBMIT_HOURS)
+
+
+def day_status(day, deadline=None, subs=None):
+    """{"approved_at": datetime of the first approved photo that day (by the deadline, if given) or None,
+        "pending": a photo sent by then is still waiting for Claude, "last": the latest submission that day}"""
+    subs = submissions() if subs is None else subs
+    approved_at, pending, last = None, False, None
+    for s in subs:
+        if s.get("day") != day.isoformat():
+            continue
+        sent = _parse(s.get("submitted_at"))
+        last = s
+        if deadline is not None and (sent is None or sent > deadline):
+            continue
+        if s.get("status") == APPROVED and (approved_at is None or sent < approved_at):
+            approved_at = sent
+        elif s.get("status") == PENDING:
+            pending = True
+    return {"approved_at": approved_at, "pending": pending, "last": last}
+
+
+def today_plan(now):
+    """For the GUI and the tracker's popups: None if today isn't a library day, else
+    {"request_at", "deadline", "approved_at", "pending", "last"}."""
+    days = library_days()
+    if now.date() not in days:
+        return None
+    request_at, deadline = schedule(now.date(), days[now.date()])
+    status = day_status(now.date(), deadline)
+    return dict(status, request_at=request_at, deadline=deadline)
+
+
+def _record_submission(entry):
+    with locked(LOG_PATH):
+        data = read_json(LOG_PATH, {})
+        data.setdefault("submissions", []).append(entry)
+        write_json(LOG_PATH, data)
+
+
+def submit_photo(path, now=None, check=None):
+    """Send a library photo for today. Returns (status, message): APPROVED / REJECTED / PENDING, or "error" when
+    it wasn't sent at all (wrong date, unreadable file, no API key). Blocks for Claude (a few seconds).
+    `check` replaces Claude_Vision.check_library_photo (tests)."""
+    now = now or datetime.now()
+    check = check or Claude_Vision.check_library_photo
+    today = now.date()
+    try:
+        taken = Photos.date_taken(path)
+    except Photos.PhotoError as e:
+        return "error", str(e)
+    if taken is None:
+        return "error", ("This photo has no record of when it was taken (EXIF date). Send the original photo from "
+                         "your phone, not a screenshot or a copy from a messaging app.")
+    if taken != today:
+        return "error", f"This photo was taken {day_label(taken)}, not today. It has to be taken today."
+
+    os.makedirs(PHOTOS_DIR, exist_ok=True)
+    ext = os.path.splitext(path)[1].lower() or ".jpg"
+    copy_name = f"{today.isoformat()}_{now:%H%M%S}_{uuid.uuid4().hex[:6]}{ext}"
+    try:
+        shutil.copy2(path, os.path.join(PHOTOS_DIR, copy_name))
+    except OSError as e:
+        return "error", f"Couldn't save a copy of the photo ({type(e).__name__})."
+
+    entry = {"id": uuid.uuid4().hex, "day": today.isoformat(), "submitted_at": now.isoformat(timespec="seconds"),
+             "photo": copy_name, "taken": taken.isoformat(), "status": PENDING, "reason": "", "checked_at": None,
+             "tries": 1}
+    try:
+        verdict = check(os.path.join(PHOTOS_DIR, copy_name))
+    except Claude_Vision.VisionError as e:
+        if not e.temporary:
+            entry.update(status=REJECTED, reason=f"Couldn't be checked: {e}",
+                         checked_at=datetime.now().isoformat(timespec="seconds"))
+            _record_submission(entry)
+            return "error", f"{e}\n\nThe photo was saved, but it wasn't checked. Fix that and send it again."
+        entry["reason"] = str(e)
+        _record_submission(entry)
+        log(f"library photo saved, check pending: {e}")
+        return PENDING, (f"{e}\n\nThe photo is saved and counts as sent at {clock(now)}. The tracker asks Claude "
+                         f"again every {VISION_RETRY_SECONDS // 60} minutes.")
+    entry.update(status=APPROVED if verdict.approved else REJECTED, reason=verdict.reason,
+                 checked_at=datetime.now().isoformat(timespec="seconds"))
+    _record_submission(entry)
+    log(f"library photo {entry['status']}")
+    if verdict.approved:
+        return APPROVED, f"Library photo approved. {verdict.reason}"
+    return REJECTED, f"Library photo not accepted: {verdict.reason}\n\nYou can send another one."
+
+
+def retry_pending(now=None, check=None):
+    """Ask Claude again about photos it couldn't check yet (at most every VISION_RETRY_SECONDS each).
+    Returns [(status, message)] for the ones that got an answer."""
+    now = now or datetime.now()
+    check = check or Claude_Vision.check_library_photo
+    due = []
+    for s in submissions():
+        if s.get("status") != PENDING:
+            continue
+        last_try = _parse(s.get("checked_at")) or _parse(s.get("submitted_at")) or now
+        if (now - last_try).total_seconds() >= VISION_RETRY_SECONDS:
+            due.append(s)
+    results = []
+    for s in due:
+        update = {"checked_at": datetime.now().isoformat(timespec="seconds")}
+        try:
+            verdict = check(os.path.join(PHOTOS_DIR, s["photo"]))
+        except Claude_Vision.VisionError as e:
+            update["reason"] = str(e)
+            if not e.temporary:
+                update["status"] = REJECTED
+                results.append((REJECTED, f"The library photo you sent at {clock(_parse(s['submitted_at']))} "
+                                          f"couldn't be checked: {e}"))
+        else:
+            update.update(status=APPROVED if verdict.approved else REJECTED, reason=verdict.reason)
+            sent = clock(_parse(s["submitted_at"]))
+            results.append((update["status"], f"The library photo you sent at {sent} was "
+                                              f"{'approved' if verdict.approved else 'not accepted'}: {verdict.reason}"))
+        with locked(LOG_PATH):
+            data = read_json(LOG_PATH, {})
+            for entry in data.get("submissions", []):
+                if entry.get("id") == s.get("id"):
+                    entry.update(update)
+                    entry["tries"] = int(entry.get("tries", 1)) + 1
+            write_json(LOG_PATH, data)
+    return results
+
+
+def judge(now=None):
+    """Record library violations: library days with no approved photo by the deadline, and rolling 7-day
+    windows with too few approved visits. Repeats are no-ops. Called by the tracker."""
+    now = now or datetime.now()
+    start = Violations.tracking_start(now, create=True)
+    subs = submissions()
+    oldest = max(start, now.date() - timedelta(days=JUDGE_LOOKBACK_DAYS))
+
+    passes = free_pass_days()
+    for day, set_at in sorted(library_days().items()):
+        if day < oldest or day in passes:
+            continue  # a free pass used later the same day still excuses it at report time (Violations.py)
+        _, deadline = schedule(day, set_at)
+        if deadline > now:
+            continue
+        status = day_status(day, deadline, subs)
+        if status["approved_at"] is None and not status["pending"]:
+            text = f"{day_label(day)} was a library day, but no library photo was approved by {clock(deadline)}"
+            Violations.record(Violations.LIBRARY, f"library-day-{day.isoformat()}", text, deadline, day=day,
+                              excusable_by_pass=True, now=now)
+
+    approved = approved_days()
+    pending_days = {s.get("day") for s in subs if s.get("status") == PENDING}
+    last_finished = (now - timedelta(seconds=DAY_JUDGE_DELAY_SECONDS)).date() - timedelta(days=1)
+    day = oldest
+    while day <= last_finished:
+        window_start = day - timedelta(days=LIBRARY_WINDOW_DAYS - 1)
+        window = [window_start + timedelta(days=i) for i in range(LIBRARY_WINDOW_DAYS)]
+        if window_start >= start and not any(d.isoformat() in pending_days for d in window):
+            visits = sum(1 for d in window if d in approved)
+            if visits < LIBRARY_VISITS_PER_WEEK:
+                text = (f"{day_label(day)}: {visits} approved library visit{'s' if visits != 1 else ''} in the "
+                        f"{LIBRARY_WINDOW_DAYS} days {day_label(window_start)} to {day_label(day)} "
+                        f"({LIBRARY_VISITS_PER_WEEK} needed)")
+                Violations.record(Violations.LIBRARY, f"library-week-{day.isoformat()}", text,
+                                  datetime.combine(day + timedelta(days=1), dtime.min), day=day, now=now)
+        day += timedelta(days=1)
+
+
+def visits_in_window(today):
+    """(approved visits in the last LIBRARY_WINDOW_DAYS days including today, the first day of that window)."""
+    first = today - timedelta(days=LIBRARY_WINDOW_DAYS - 1)
+    approved = approved_days()
+    return sum(1 for i in range(LIBRARY_WINDOW_DAYS) if first + timedelta(days=i) in approved), first
+
+
+def reminder_due(now, plan, reminder_minutes=LIBRARY_REMINDER_MINUTES):
+    """Which popup today's plan calls for right now: "request" (from request time), "reminder" (the last
+    LIBRARY_REMINDER_MINUTES before the deadline), or None (not due, done, waiting on Claude, or too late)."""
+    if plan is None or plan["approved_at"] is not None or plan["pending"]:
+        return None
+    if now < plan["request_at"] or now >= plan["deadline"]:
+        return None
+    if now >= plan["deadline"] - timedelta(minutes=reminder_minutes):
+        return "reminder"
+    return "request"
