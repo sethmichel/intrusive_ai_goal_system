@@ -67,6 +67,9 @@ LEGACY_INTRO_KEYS = {WORK: Discord_Notifier.LEGACY_MESSAGE_KEY}
 WAITING = "waiting"
 SENT = "sent"
 EXCUSED = "excused"
+# the report's last line: it arrives the morning after, so most of what's in it is about yesterday
+REPORT_TIMING_NOTE = ("(Violations pool together and are all sent at once at 9 AM the next morning, so most "
+                      "of these are about yesterday.)")
 HOLD_BEFORE_NEXT_SECONDS = 3600  # a late report this close to the next 9 AM waits for it
 MAX_KEPT = 1000  # oldest violations are forgotten past this (days older than ~2 months are never re-judged)
 
@@ -194,6 +197,7 @@ def build_report(violations, now):
             continue
         intro = Discord_Notifier.load_section_message(key, LEGACY_INTRO_KEYS.get(section)) or default
         lines += ["", intro, *[f"- {v['text']}" for v in items]]
+    lines += ["", REPORT_TIMING_NOTE]
     return "\n".join(lines)
 
 

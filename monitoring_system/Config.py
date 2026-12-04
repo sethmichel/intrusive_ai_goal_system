@@ -77,12 +77,12 @@ BLOCKED_NOTIFICATION_PRIORITY = 1  # Pushover priority, see Push_Notifier.py
 BLOCKED_REPEAT_SECONDS = 300  # re-notify this often while a blocked item stays focused
 BLOCKED_MIN_GAP_SECONDS = 30  # never notify more often than this (stops tab-flipping spam)
 
-# ── lockdown (v1.5 part 1) -- OFF while the app is still being developed ──
+# ── lockdown (v1.5 part 1) ──
 # When True: a browser whose extension isn't reporting (removed, disabled, not allowed in private
 # windows, or Firefox & co.) is closed and you get a push. (The tray icon has no right-click menu either way.)
 # When False those tamper checks only log + beep. The 1-minute restart task is separate: it's only
 # installed by `computer_app/install_startup.ps1 -Lockdown`. See design_docs/v1.5_how_work_mode_works.md "Turning on lockdown".
-LOCKDOWN_ENABLED = False
+LOCKDOWN_ENABLED = True
 EXTENSION_SILENT_SECONDS = 90  # a browser in front with no extension report for this long = tampering
 EXTENSION_GRACE_SECONDS = 20  # ...but only after it's been in front this long (browser just started)
 TAMPER_REPEAT_SECONDS = 60  # don't close the same browser more often than this
@@ -97,7 +97,7 @@ UNSUPPORTED_BROWSERS = frozenset({
 # ── work mode (Work_Mode.py) ──
 # False = "learning" work mode: nothing new is blocked; every app and website you use in work mode is
 # added to the allow list file, so you can prune it into the real list. True = enforce the allow list.
-WORK_MODE_ENFORCE = False
+WORK_MODE_ENFORCE = True
 WORK_MODE_STOP_DELAY_SECONDS = 60  # the "end work mode" confirm button unlocks after this long
 # allowed in work mode on top of the allow list: anything under C:\Windows (cmd, PowerShell 5, Settings,
 # Task Manager, ...), the browsers the extension covers (sites are filtered per URL instead), and these

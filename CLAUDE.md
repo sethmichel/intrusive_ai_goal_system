@@ -14,9 +14,9 @@ A personal accountability system on Windows: tracks app/website usage, tracks go
 - `design_docs/` (gitignored, local only) — `v1.6_design.md` (current design), `v1.6_how_accountability_works.md` (user guide for the v1.6 rules), `v1.5_how_work_mode_works.md` (work mode, the allow list, turning on lockdown), `v1.5_design.md`. Gitignored because the v1.6 design names the secret goal.
 - `deprecated/server/` (Pi API) and `deprecated/phone_app/` (Expo) — **paused, see below**. `deprecated/goal_system/` is the old goal list, unused since v1.6 (`Long_Term_Goals.py` replaced it; nothing imports it).
 
-## Lockdown is off on purpose
+## Lockdown is on
 
-v1.5 part 1 ("make it hard to turn off") is built as a skeleton but **not switched on** while the app is still changing: `Config.LOCKDOWN_ENABLED = False` (browser tamper checks only log) and the once-a-minute restart task is only installed by `install_startup.ps1 -Lockdown` (admin). Don't turn either on unless asked. (The tray icon has no right-click menu / Quit at all, lockdown or not: left-click opens the GUI, and the app is stopped by ending ActivityTracker.exe in Task Manager.) Likewise `Config.WORK_MODE_ENFORCE = False` keeps work mode in "learning" mode (records apps/sites into the allow list instead of blocking) until the user has pruned the list.
+The user turned on all of v1.5 part 1 ("make it hard to turn off"): `Config.LOCKDOWN_ENABLED = True` (a browser whose extension isn't reporting gets closed) and `Config.WORK_MODE_ENFORCE = True` (work mode blocks anything not on the allow list; `False` is "learning" mode, which records apps/sites into the list instead). The once-a-minute restart task comes from `install_startup.ps1 -Lockdown` (admin). Don't turn any of these off unless asked. (The tray icon has no right-click menu / Quit at all: left-click opens the GUI, and the app is stopped by ending ActivityTracker.exe in Task Manager. With the task installed, it comes back within a minute; rebuilding the exe needs `Disable-ScheduledTask -TaskName "Activity Tracker"` from an admin PowerShell first, then `Enable-ScheduledTask` afterwards.)
 
 ## Update windows: never just kill the tracker
 
