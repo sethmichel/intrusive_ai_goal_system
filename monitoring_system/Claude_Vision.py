@@ -1,10 +1,11 @@
 import json
+import time
 from collections import namedtuple
 from datetime import datetime, timedelta
 
 import Photos
 from App_Log import log
-from Config import CLAUDE_API_KEY_PATH, CLAUDE_MODEL
+from Config import CLAUDE_API_KEY_PATH, CLAUDE_CONNECT_TIMEOUT_SECONDS, CLAUDE_MODEL, CLAUDE_TIMEOUT_SECONDS
 
 '''
 asks Claude (Config.CLAUDE_MODEL, Sonnet 5.5) to check an image, through the official Anthropic SDK:
@@ -22,12 +23,17 @@ The API key is read from Config.CLAUDE_API_KEY_PATH (outside the repo; just the 
 key=value). Images are sent as JPEG via Photos.jpeg_base64 (HEIC photos converted locally first).
 
 Errors raise VisionError with a message for a popup; `temporary` says whether trying again later could work
-(offline, rate limit, Claude overloaded) as opposed to a missing key or a refused image.
+(offline, rate limit, Claude overloaded) as opposed to a missing key or a refused image. A check gives up after
+Config.CLAUDE_TIMEOUT_SECONDS (1 minute) in all, retries included, so a dead network doesn't hold the
+"Checking the photo" popup for minutes; the photo is then pending and retried later (Library.py).
 '''
 
 MAX_TOKENS = 8000
 EFFORT = "medium"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+MAX_TRIES = 3  # within CLAUDE_TIMEOUT_SECONDS in all
+RETRY_PAUSE_SECONDS = 2  # 2 s before the 2nd try, 4 s before the 3rd
+MIN_TRY_SECONDS = 10  # don't start a try with less time than this left
 
 Verdict = namedtuple("Verdict", "approved reason fields")
 
@@ -95,6 +101,24 @@ def _api_key():
     raise VisionError("The Claude API key file is missing or empty (claude_api_key_SECRETS.txt in the Secrets folder).")
 
 
+def _create_within_deadline(anthropic, client, **request):
+    """client.beta.messages.create, retried on what's worth retrying (no connection, rate limit, Claude overloaded
+    or erroring) like the SDK would, except that all tries together never take longer than CLAUDE_TIMEOUT_SECONDS
+    (the SDK's own retries would wait out its timeout up to 3 times). Raises the last error."""
+    import httpx
+    deadline = time.monotonic() + CLAUDE_TIMEOUT_SECONDS
+    for attempt in range(1, MAX_TRIES + 1):
+        left = deadline - time.monotonic()
+        try:
+            return client.beta.messages.create(
+                timeout=httpx.Timeout(left, connect=min(CLAUDE_CONNECT_TIMEOUT_SECONDS, left)), **request)
+        except (anthropic.APIConnectionError, anthropic.RateLimitError, anthropic.InternalServerError):
+            pause = RETRY_PAUSE_SECONDS * attempt
+            if attempt == MAX_TRIES or deadline - time.monotonic() - pause < MIN_TRY_SECONDS:
+                raise
+            time.sleep(pause)
+
+
 def _ask(system, image_path, text, schema):
     """One structured-output request about one image; returns the parsed JSON dict. Raises VisionError."""
     try:
@@ -105,9 +129,10 @@ def _ask(system, image_path, text, schema):
         image_data = Photos.jpeg_base64(image_path)
     except Photos.PhotoError as e:
         raise VisionError(str(e)) from None
-    client = anthropic.Anthropic(api_key=_api_key(), timeout=90.0, max_retries=2)
+    client = anthropic.Anthropic(api_key=_api_key(), max_retries=0)  # retries: _create_within_deadline
     try:
-        response = client.beta.messages.create(
+        response = _create_within_deadline(
+            anthropic, client,
             model=CLAUDE_MODEL,
             max_tokens=MAX_TOKENS,
             betas=[FALLBACK_BETA],

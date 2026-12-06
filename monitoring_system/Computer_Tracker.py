@@ -30,8 +30,10 @@ from Config import (
     SUMMARY_IGNORED_APPS,
 )
 import Run_Guard
+import Sync
 from Accountability import Accountability
 from Api_Sync import ApiSync
+from App_Log import log
 from Browser_Guard import BrowserGuard
 from Push_Notifier import BlockedContentNotifier
 from Tracker_UI import TrackerUI
@@ -51,6 +53,8 @@ violation) and keeps this run's record + heartbeat; a crash or Ctrl+C is written
 poll, Accountability.poll() picks up update window requests; at start, after midnight and every
 ACCOUNTABILITY_CHECK_SECONDS, Accountability.run() judges finished days and deadlines (work goals, library,
 long-term goal), shows the library / subgoal popups, and sends the friend's 9 AM report (background thread).
+Two-machine sync (Sync.py): at start, the first time sync is on, this machine's data is copied into the sync
+folder; a start or a wake-up from sleep begins the startup wait before this machine judges or sends anything.
 
 Every time a session ends (focus change, suspend, midnight, lock, quit) the finished duration is
 also pushed to the Pi API via Api_Sync (offline-queued if the Pi is unreachable). The CSVs remain
@@ -83,6 +87,15 @@ def main():
     if lock is None:
         print("Another tracker instance is already running; exiting.")
         return
+
+    # two-machine sync: the first start with it on copies this machine's data into the sync folder (Sync.py);
+    # before anything reads or writes the synced files
+    log(f"this machine: {Sync.describe()}")
+    try:
+        Sync.migrate()
+    except Exception:
+        log(f"WARNING: sync: copying the local data into the sync folder failed:\n{traceback.format_exc()}")
+    Sync.mark_started(datetime.now())  # wait for the other machine's newest files before judging
 
     ensure_summary_dir()
     check_and_summarize_old_dailies()
@@ -175,6 +188,7 @@ def main():
                     session_start = None
                 work.on_suspend_gap(end_time, now)
                 guard.on_resume()
+                Sync.mark_started(now)  # Drive needs a moment to catch up after sleep, like after a start
             last_poll_time = now
 
             # ── midnight rollover ──

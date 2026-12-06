@@ -10,8 +10,8 @@ import Event_Log
 import Update_Window
 import Violations
 from App_Log import log
-from Config import (ACCOUNTABILITY_DIR, BOOT_EVENT_MARGIN_SECONDS, HEARTBEAT_SECONDS, KILL_GRACE_SECONDS,
-                    STARTUP_GRACE_SECONDS)
+from Config import (ACCOUNTABILITY_DIR, BOOT_EVENT_MARGIN_SECONDS, DEVICE, DEVICE_REASON, HEARTBEAT_SECONDS,
+                    KILL_GRACE_SECONDS, SLEEP_AWARE_KILL_DETECTION, STARTUP_GRACE_SECONDS)
 from Json_Files import read_json, write_json
 from Push_Notifier import notify
 
@@ -38,6 +38,11 @@ At the next start, judge_previous() decides what happened to the last run. "died
        (Killing it, playing for hours, then cutting the power doesn't hide: the logs keep going meanwhile.)
      - neither: the PC never went down, so the tracker was ended while the PC kept running -> violation,
        however quickly it was restarted.
+     Sleep, laptops only (Config.SLEEP_AWARE_KILL_DETECTION; design_docs/how_laptops_work.md): in sleep / Modern Standby Windows freezes the tracker, so it writes nothing,
+     but keeps logging events. So "within KILL_GRACE_SECONDS" means seconds the PC was awake, and events logged
+     while it was asleep don't count as activity: a laptop that fell asleep with the tracker running and then
+     restarted for Windows Update, or lost power, without waking up first is forgiven. Killing the tracker and
+     then using the PC is still caught: that's awake time.
      When the PC went down, the tracker still has to be back soon after the next sign-in: signed in for more
      than STARTUP_GRACE_SECONDS before it started -> violation (it starts at sign-in by itself).
      If the event log can't be read, nothing is recorded and the phone gets a push saying so.
@@ -57,6 +62,7 @@ UNKNOWN = "unknown"
 CLEAN = "clean"
 
 Verdict = namedtuple("Verdict", "kind detail occurred_at")  # occurred_at: local datetime, for violations
+SLEEP_EDGE_SECONDS = 5  # events this close to a sleep/wake are the transition itself, not the PC being used
 
 _lock = threading.Lock()
 _run = None            # this process's run record, once start() has run
@@ -95,9 +101,53 @@ def _pc_went_down(events, went_down, restart, detail):
     return Verdict(PC_DOWN, detail, None)
 
 
-def judge_previous(prev, restart, events=Event_Log, windows=Update_Window):
+def _awake_deadline(start, until, sleeps, grace=KILL_GRACE_SECONDS):
+    """The moment the PC had been awake (not asleep) for `grace` seconds after `start`, or None if that didn't
+    happen by `until`. A frozen tracker can't write while the PC sleeps, so only awake time counts."""
+    moment, left = start, grace
+    for sleep_start, sleep_end in sleeps:
+        if sleep_end <= moment:
+            continue
+        if sleep_start > moment:
+            if sleep_start - moment >= left:
+                break
+            left -= sleep_start - moment
+        moment = max(moment, sleep_end)
+    deadline = moment + left
+    return deadline if deadline <= until else None
+
+
+def _first_awake_activity(events, after, before, sleeps):
+    """The first event in System/Application within [after, before] logged while the PC was awake, or None.
+    (Windows keeps logging during Modern Standby, but that's not the PC being used.)"""
+    if after is None:
+        return None
+    moment = after
+    for sleep_start, sleep_end in list(sleeps) + [(before, before)]:
+        if sleep_end <= moment:
+            continue
+        end = min(sleep_start, before)
+        if end - moment > 2 * SLEEP_EDGE_SECONDS:
+            found = events.first_activity(moment + SLEEP_EDGE_SECONDS, end - SLEEP_EDGE_SECONDS)
+            if found is not None:
+                return found
+        moment = max(moment, sleep_end)
+        if moment >= before:
+            break
+    return None
+
+
+def _asleep_note(sleeps, died):
+    """' (it went to sleep at 6:59 PM first)' when the PC fell asleep right after the tracker's last sign of life."""
+    first = next((s for s in sleeps if s[0] <= died + KILL_GRACE_SECONDS), None)
+    return f" (it went to sleep at {_short_clock(first[0], died)} first)" if first else ""
+
+
+def judge_previous(prev, restart, events=Event_Log, windows=Update_Window,
+                   sleep_aware=SLEEP_AWARE_KILL_DETECTION):
     """What happened to the last run (see the top of this file). `prev` is its record, `restart` (epoch)
-    when this run started. `events`/`windows` are replaceable for tests."""
+    when this run started. `events`/`windows` are replaceable for tests; `sleep_aware` defaults to this machine's
+    Config.SLEEP_AWARE_KILL_DETECTION (on for laptops)."""
     if not isinstance(prev, dict) or not prev.get("started_at"):
         return Verdict(FIRST_RUN, "no earlier run recorded", None)
     pid = int(prev.get("pid") or 0)
@@ -115,33 +165,45 @@ def judge_previous(prev, restart, events=Event_Log, windows=Update_Window):
 
         window = windows.covering(datetime.fromtimestamp(died))
         covered_until = window["end"].timestamp() if window else died
-        if window and restart <= covered_until + KILL_GRACE_SECONDS:
+        # when the PC slept (laptops: Modern Standby), the tracker was frozen with it: the grace and the activity
+        # checks below only count time the PC was awake. Laptops only (Config.SLEEP_AWARE_KILL_DETECTION); with no
+        # sleeps it's the desktop's original rules. (Fakes in tests may not have sleep_periods.)
+        sleep_lookup = getattr(events, "sleep_periods", None) if sleep_aware else None
+        sleeps = sleep_lookup(covered_until, restart) if sleep_lookup else []
+        if window and (restart <= covered_until + KILL_GRACE_SECONDS
+                       or _awake_deadline(covered_until, restart, sleeps) is None):
             return Verdict(UPDATE_WINDOW, f"stopped at {_clock(died)} during an update window", None)
-        start_of_gap = covered_until + KILL_GRACE_SECONDS
         what = ("the activity tracker stayed off after my update window ended" if window else
                 "the activity tracker was closed (it didn't crash, and no update window was open)")
         occurred = datetime.fromtimestamp(covered_until)
+        asleep = _asleep_note(sleeps, covered_until)
 
         session_end = events.first_session_end(died - 60, restart)
         boot = events.first_boot(died, restart)
         if session_end is not None and (boot is None or session_end <= boot):
-            if session_end <= start_of_gap:
-                return _pc_went_down(events, session_end, restart, f"stopped at {_clock(died)}; the PC shut down / "
-                                                                   f"signed out at {_short_clock(session_end, died)}")
+            gap_start = _awake_deadline(covered_until, session_end, sleeps)
+            if gap_start is None or session_end <= gap_start:
+                initiator = getattr(events, "shutdown_initiator", None)
+                who = initiator(died - 60, session_end + 60) if initiator else None
+                return _pc_went_down(events, session_end, restart,
+                                     f"stopped at {_clock(died)}{asleep}; the PC shut down / signed out at "
+                                     f"{_short_clock(session_end, died)}" + (f" (started by {who})" if who else ""))
             return Verdict(VIOLATION, f"{_clock(covered_until)}: {what}, and the PC kept running without it until "
                                       f"it shut down / signed out at {_short_clock(session_end, covered_until)}",
                            occurred)
         if boot is not None:
-            activity = events.first_activity(start_of_gap, boot - BOOT_EVENT_MARGIN_SECONDS)
+            gap_start = _awake_deadline(covered_until, boot, sleeps)
+            activity = _first_awake_activity(events, gap_start, boot - BOOT_EVENT_MARGIN_SECONDS, sleeps)
             if activity is None:
-                return _pc_went_down(events, boot, restart, f"stopped at {_clock(died)}; the PC lost power or "
+                return _pc_went_down(events, boot, restart, f"stopped at {_clock(died)}{asleep}; the PC lost power or "
                                                             f"crashed (it booted at {_short_clock(boot, died)} with "
-                                                            f"no activity logged in between)")
+                                                            f"no activity logged in between while it was awake)")
             return Verdict(VIOLATION, f"{_clock(covered_until)}: {what}, and the PC was still on without it (Windows "
                                       f"logged activity at {_short_clock(activity, covered_until)}) before it lost "
                                       f"power", occurred)
         if window:
-            activity = events.first_activity(start_of_gap, restart - 30)
+            activity = _first_awake_activity(events, _awake_deadline(covered_until, restart, sleeps),
+                                             restart - 30, sleeps)
             if activity is None:
                 return Verdict(UPDATE_WINDOW, f"stopped at {_clock(died)} during an update window; the PC wasn't "
                                               f"in use before the restart", None)
@@ -170,6 +232,8 @@ def start():
     restart = time.time()
     prev = read_json(STATE_PATH, {})
     verdict = judge_previous(prev, restart)
+    log(f"this machine: {DEVICE} ({DEVICE_REASON}); sleep-aware kill detection "
+        f"{'on' if SLEEP_AWARE_KILL_DETECTION else 'off'}")
     log(f"previous run: {verdict.kind} ({verdict.detail})")
     if verdict.kind == VIOLATION:
         Violations.record(Violations.APP_CLOSED, f"app-closed-{prev.get('run_id', prev.get('started_at'))}",

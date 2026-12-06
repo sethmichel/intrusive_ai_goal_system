@@ -4,7 +4,7 @@ import urllib.error
 import urllib.request
 
 from App_Log import log
-from Config import DISCORD_INFO_PATH
+from Config import DISCORD_INFO_PATH, NETWORK_TIMEOUT_SECONDS
 from Push_Notifier import send_push_notification, split_text
 
 '''
@@ -23,6 +23,8 @@ logged), one "key=value" per line:
     library_message=...           a missed library photo, too few library visits in a week
     failed_subgoal_message=...    an overdue subgoal, or no next subgoal set in time (long-term goals
                                   themselves have no due date, so they have no message of their own)
+    synced_late_message=...       the other computer's data arrived over a day late (two-machine sync)
+    went_silent_message=...       the other computer hasn't checked in for a week (two-machine sync)
     (message=... is v1.5's name for failed_workgoal_message and still works)
 Other keys in the file (app_id, public_key, ...) are ignored.
 
@@ -100,7 +102,7 @@ def _post(token, path, payload):
         method="POST",
         headers={"Authorization": f"Bot {token}", "Content-Type": "application/json", "User-Agent": USER_AGENT},
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
+    with urllib.request.urlopen(request, timeout=NETWORK_TIMEOUT_SECONDS) as response:
         return json.loads(response.read().decode("utf-8") or "{}")
 
 

@@ -12,6 +12,7 @@ from Config import (
     BLOCKED_NOTIFICATION_PRIORITY,
     BLOCKED_REPEAT_SECONDS,
     BLOCKED_MIN_GAP_SECONDS,
+    NETWORK_TIMEOUT_SECONDS,
 )
 
 '''
@@ -73,7 +74,7 @@ def send_push_notification(message, priority=0):
         "priority": priority,
     }).encode()
     try:
-        with urllib.request.urlopen(PUSHOVER_URL, data=data, timeout=5) as response:
+        with urllib.request.urlopen(PUSHOVER_URL, data=data, timeout=NETWORK_TIMEOUT_SECONDS) as response:
             return response.status == 200
     except (urllib.error.URLError, OSError) as e:
         # don't print the exception body: an HTTPError's URL/response could echo the token

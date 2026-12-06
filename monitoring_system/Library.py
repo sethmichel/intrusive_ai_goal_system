@@ -5,6 +5,7 @@ from datetime import date, datetime, time as dtime, timedelta
 
 import Claude_Vision
 import Photos
+import Sync
 import Violations
 from App_Log import log
 from Config import (
@@ -41,17 +42,24 @@ library visits, proven with a photo taken at the library that Claude approves (C
 
 The photo gets from the phone to the PC by hand (any folder); iPhone HEIC photos are fine (Photos.py).
 
-File (data/library/, gitignored):
+File, in this machine's sync folder (Sync.py; photos in library_photos/), or data/library/ when sync is off:
   library_log.json  {"submissions": [{"id", "day", "submitted_at", "photo", "taken", "status", "reason",
                                       "checked_at", "tries"}]}   status: approved | rejected | pending
+Two machines: every machine's submissions count (an approved photo sent on the laptop satisfies the library day
+on the PC). A pending photo is retried only by the machine it was sent on (it has the photo); the other machine
+just sees the answer when it arrives.
 '''
 
-LOG_PATH = os.path.join(LIBRARY_DIR, "library_log.json")
-PHOTOS_DIR = os.path.join(LIBRARY_DIR, "photos")
+LOG_PATH = Sync.own_path(Sync.LIBRARY_LOG, os.path.join(LIBRARY_DIR, "library_log.json"))
+PHOTOS_DIR = Sync.own_path(Sync.LIBRARY_PHOTOS, os.path.join(LIBRARY_DIR, "photos"))
+LOCAL_LOG_PATH = os.path.join(LIBRARY_DIR, "library_log.json")
+DAY_KEY_PREFIX = "library-day-"
+WEEK_KEY_PREFIX = "library-week-"
 
 APPROVED = "approved"
 REJECTED = "rejected"
 PENDING = "pending"
+STATUS_RANK = {APPROVED: 3, REJECTED: 2, PENDING: 1}  # the same submission on two machines: the most final wins
 JUDGE_LOOKBACK_DAYS = 60
 
 
@@ -66,8 +74,23 @@ def clock(moment):
     return hour_label(moment.hour, moment.minute)
 
 
-def submissions():
+def _own_submissions():
     return [s for s in read_json(LOG_PATH, {}).get("submissions", []) if isinstance(s, dict)]
+
+
+def submissions():
+    """Every machine's submissions, oldest first. One without an id gets a stable one (machine + time sent)."""
+    by_id = {}
+    for device, raw in Sync.read_all(Sync.LIBRARY_LOG, LOCAL_LOG_PATH, {}):
+        entries = raw.get("submissions", [])
+        for s in entries if isinstance(entries, list) else []:
+            if not isinstance(s, dict):
+                continue
+            sid = s.get("id") or f"{device}-{s.get('submitted_at')}-{s.get('photo')}"
+            old = by_id.get(sid)
+            if old is None or STATUS_RANK.get(s.get("status"), 0) > STATUS_RANK.get(old.get("status"), 0):
+                by_id[sid] = s
+    return sorted(by_id.values(), key=lambda s: str(s.get("submitted_at") or ""))
 
 
 def approved_days():
@@ -182,7 +205,7 @@ def retry_pending(now=None, check=None):
     now = now or datetime.now()
     check = check or Claude_Vision.check_library_photo
     due = []
-    for s in submissions():
+    for s in _own_submissions():  # only this machine has the photo of its own submissions
         if s.get("status") != PENDING:
             continue
         last_try = _parse(s.get("checked_at")) or _parse(s.get("submitted_at")) or now
@@ -229,28 +252,67 @@ def judge(now=None):
         _, deadline = schedule(day, set_at)
         if deadline > now:
             continue
-        status = day_status(day, deadline, subs)
-        if status["approved_at"] is None and not status["pending"]:
-            text = f"{day_label(day)} was a library day, but no library photo was approved by {clock(deadline)}"
-            Violations.record(Violations.LIBRARY, f"library-day-{day.isoformat()}", text, deadline, day=day,
+        text = _day_violation(day, set_at, subs)
+        if text:
+            Violations.record(Violations.LIBRARY, f"{DAY_KEY_PREFIX}{day.isoformat()}", text, deadline, day=day,
                               excusable_by_pass=True, now=now)
 
     approved = approved_days()
-    pending_days = {s.get("day") for s in subs if s.get("status") == PENDING}
     last_finished = (now - timedelta(seconds=DAY_JUDGE_DELAY_SECONDS)).date() - timedelta(days=1)
     day = oldest
     while day <= last_finished:
-        window_start = day - timedelta(days=LIBRARY_WINDOW_DAYS - 1)
-        window = [window_start + timedelta(days=i) for i in range(LIBRARY_WINDOW_DAYS)]
-        if window_start >= start and not any(d.isoformat() in pending_days for d in window):
-            visits = sum(1 for d in window if d in approved)
-            if visits < LIBRARY_VISITS_PER_WEEK:
-                text = (f"{day_label(day)}: {visits} approved library visit{'s' if visits != 1 else ''} in the "
-                        f"{LIBRARY_WINDOW_DAYS} days {day_label(window_start)} to {day_label(day)} "
-                        f"({LIBRARY_VISITS_PER_WEEK} needed)")
-                Violations.record(Violations.LIBRARY, f"library-week-{day.isoformat()}", text,
-                                  datetime.combine(day + timedelta(days=1), dtime.min), day=day, now=now)
+        text = _week_violation(day, start, subs, approved)
+        if text:
+            Violations.record(Violations.LIBRARY, f"{WEEK_KEY_PREFIX}{day.isoformat()}", text,
+                              datetime.combine(day + timedelta(days=1), dtime.min), day=day, now=now)
         day += timedelta(days=1)
+
+
+def _day_violation(day, set_at, subs):
+    """The violation text for library day `day` (switched on at `set_at`), or None if a photo was approved by
+    its deadline or one sent by then is still waiting for Claude."""
+    _, deadline = schedule(day, set_at)
+    status = day_status(day, deadline, subs)
+    if status["approved_at"] is not None or status["pending"]:
+        return None
+    return f"{day_label(day)} was a library day, but no library photo was approved by {clock(deadline)}"
+
+
+def _week_violation(day, start, subs, approved):
+    """The violation text if the LIBRARY_WINDOW_DAYS days ending on `day` had too few approved visits, else None
+    (also None while a photo in that window is waiting for Claude)."""
+    window_start = day - timedelta(days=LIBRARY_WINDOW_DAYS - 1)
+    if start is None or window_start < start:
+        return None
+    window = [window_start + timedelta(days=i) for i in range(LIBRARY_WINDOW_DAYS)]
+    pending_days = {s.get("day") for s in subs if s.get("status") == PENDING}
+    if any(d.isoformat() in pending_days for d in window):
+        return None
+    visits = sum(1 for d in window if d in approved)
+    if visits >= LIBRARY_VISITS_PER_WEEK:
+        return None
+    return (f"{day_label(day)}: {visits} approved library visit{'s' if visits != 1 else ''} in the "
+            f"{LIBRARY_WINDOW_DAYS} days {day_label(window_start)} to {day_label(day)} "
+            f"({LIBRARY_VISITS_PER_WEEK} needed)")
+
+
+def recheck(violation, now):
+    """The last check before the friend's report (Violations.py): does a library violation still hold with the
+    newest data from both machines? Returns its (possibly updated) text, None if it doesn't hold anymore, or the
+    old text for anything this module didn't record."""
+    key = violation.get("key", "")
+    prefix = next((p for p in (DAY_KEY_PREFIX, WEEK_KEY_PREFIX) if key.startswith(p)), None)
+    try:
+        day = date.fromisoformat(key[len(prefix):]) if prefix else None
+    except ValueError:
+        day = None
+    if day is None:
+        return violation.get("text")
+    subs = submissions()
+    if prefix == DAY_KEY_PREFIX:
+        days = library_days()
+        return _day_violation(day, days[day], subs) if day in days else None
+    return _week_violation(day, Violations.tracking_start(now), subs, approved_days())
 
 
 def visits_in_window(today):

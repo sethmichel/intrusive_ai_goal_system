@@ -1,6 +1,9 @@
+import os
+import shutil
 from datetime import date, datetime, time as dtime, timedelta
 
 import Claude_Vision
+import Sync
 import Violations
 from App_Log import log
 from Config import DAY_JUDGE_DELAY_SECONDS, GOALS_SECRETS_PATH, NEXT_SUBGOAL_HOURS, SUBGOAL_MAX_DAYS
@@ -40,6 +43,17 @@ to tell Claude to fill in the fields of Claude_Vision.GOAL_PROOF_SCHEMA. Saving 
 the code doesn't know) as it is.
 A hand-made "subgoal_N": {"name", "start_date", "due_date"} entry is read as the current subgoal, and
 rewritten in the format above the next time the file is saved.
+
+Two machines (Sync.py, sync on): the subgoals move out of the secrets file into each machine's own
+goals_SECRETS.json in the sync folder ({"long_term_goal_1": {"name", "created_at", "completed",
+"current_subgoal", "completed_subgoals", "updated_at"}}, subgoals as above plus "updated_at", and for a done one
+"proof_copy" / "proof_device": a copy of the proof image in that machine's goal_proofs_SECRETS/). The hand-written
+part stays in each machine's own secrets file: the goal's name, "completed" and ai_prompt_goal_proof (those
+win over the synced copies; the name and created_at come from a synced copy if this machine's file has none).
+The secrets file's own subgoal keys are then ignored (the first start with sync on copied them over, see
+Sync.migrate). Merging: subgoals are matched by number; a done copy beats a not-done one, otherwise the
+latest updated wins. One current subgoal at a time, checked on the merged view; every save writes the merged
+view (plus the change) into this machine's copy.
 '''
 
 GOAL_KEY = "long_term_goal_1"
@@ -47,6 +61,11 @@ PROOF_PROMPT_KEY = "ai_prompt_goal_proof"
 GOAL_LABEL = "long-term goal 1"
 JUDGE_LOOKBACK_DAYS = 60
 MAX_LATE_DAYS = 60  # caps the "no next subgoal" count after a very long gap
+# sync on: this machine's copy of the subgoals and its proof image copies (None when sync is off: then the
+# subgoals live in the goals secrets file, as before sync)
+STATE_PATH = Sync.own_path(Sync.GOALS, None)
+PROOFS_DIR = Sync.own_path(Sync.GOAL_PROOFS, None)
+LOCK_PATH = STATE_PATH or GOALS_SECRETS_PATH  # held for every change to the subgoals
 
 
 def _parse_dt(text):
@@ -70,24 +89,81 @@ def _normalize_subgoal(entry, number):
     due = _parse_day(entry.get("due_date"))
     if due is None:
         return None
-    set_at = _parse_dt(entry.get("set_at"))
+    set_at = _parse_dt(entry.get("set_at")) or datetime.combine(start or due, dtime.min)
+    try:
+        number = int(entry.get("number") or number)
+    except (TypeError, ValueError):
+        return None
     return {
-        "number": int(entry.get("number") or number),
+        "number": number,
         "name": str(entry["name"]).strip(),
         "start_date": start or due,
         "due_date": due,
-        "set_at": set_at or datetime.combine(start or due, dtime.min),
+        "set_at": set_at,
+        "updated_at": _parse_dt(entry.get("updated_at")) or set_at,
         "completed_at": _parse_dt(entry.get("completed_at")),
         "proof_image": entry.get("proof_image"),
         "proof_reason": entry.get("proof_reason"),
+        "proof_copy": entry.get("proof_copy"),
+        "proof_device": entry.get("proof_device"),
     }
+
+
+def _local_raw():
+    raw = read_json(GOALS_SECRETS_PATH, {}).get(GOAL_KEY)
+    return raw if isinstance(raw, dict) else {}
 
 
 def load_goal():
     """Goal 1 as {"name", "created_at", "completed", "current", "done": [subgoals oldest first]}, or None if it
-    has no name yet. Dates/times are date/datetime objects."""
-    raw = read_json(GOALS_SECRETS_PATH, {}).get(GOAL_KEY)
-    if not isinstance(raw, dict) or not str(raw.get("name", "")).strip():
+    has no name yet. Dates/times are date/datetime objects. Sync on: merged from every machine (top of file)."""
+    if Sync.enabled():
+        return _merged_goal(_local_raw(), [c.get(GOAL_KEY) for _, c in Sync.read_all(Sync.GOALS, None, {})
+                                           if isinstance(c.get(GOAL_KEY), dict)])
+    return _goal_from_secrets(_local_raw())
+
+
+def _better(a, b):
+    """Whether copy `a` of a subgoal beats copy `b` (same number): done beats not done, then the latest update."""
+    if (a["completed_at"] is None) != (b["completed_at"] is None):
+        return a["completed_at"] is not None
+    if a["completed_at"] is not None:
+        return a["completed_at"] < b["completed_at"]
+    return a["updated_at"] > b["updated_at"]
+
+
+def _merged_goal(local, copies):
+    named = sorted((c for c in copies if str(c.get("name", "")).strip()),
+                   key=lambda c: _parse_dt(c.get("created_at")) or datetime.max)
+    name = str(local.get("name", "")).strip() or (str(named[0]["name"]).strip() if named else "")
+    if not name:
+        return None
+    created = [t for t in [_parse_dt(local.get("created_at"))] + [_parse_dt(c.get("created_at")) for c in copies] if t]
+    best = {}
+    for copy in copies:
+        entries = list(copy.get("completed_subgoals") or []) + [copy.get("current_subgoal")]
+        for i, entry in enumerate(entries, 1):
+            subgoal = _normalize_subgoal(entry, i)
+            if subgoal is None:
+                continue
+            old = best.get(subgoal["number"])
+            if old is None or _better(subgoal, old):
+                best[subgoal["number"]] = subgoal
+    done = sorted((s for s in best.values() if s["completed_at"] is not None), key=lambda s: s["number"])
+    last_done = done[-1]["number"] if done else 0
+    open_ones = [s for s in best.values() if s["completed_at"] is None and s["number"] > last_done]
+    return {
+        "name": name,
+        "created_at": _parse_dt(local.get("created_at")) or (min(created) if created else None),
+        "completed": bool(local.get("completed")) or any(bool(c.get("completed")) for c in copies),
+        "current": max(open_ones, key=lambda s: s["number"]) if open_ones else None,
+        "done": done,
+    }
+
+
+def _goal_from_secrets(raw):
+    """Goal 1 from the goals secrets file alone (sync off, and the migration to the sync folder)."""
+    if not str(raw.get("name", "")).strip():
         return None
     done = []
     for i, entry in enumerate(raw.get("completed_subgoals") or [], 1):
@@ -127,14 +203,42 @@ def _subgoal_to_json(subgoal):
         "start_date": subgoal["start_date"].isoformat(), "due_date": subgoal["due_date"].isoformat(),
         "set_at": subgoal["set_at"].isoformat(timespec="seconds"),
     }
+    if subgoal.get("updated_at") is not None:
+        out["updated_at"] = subgoal["updated_at"].isoformat(timespec="seconds")
     if subgoal.get("completed_at") is not None:
         out.update(completed_at=subgoal["completed_at"].isoformat(timespec="seconds"),
                    proof_image=subgoal.get("proof_image"), proof_reason=subgoal.get("proof_reason"))
+        if subgoal.get("proof_copy"):
+            out.update(proof_copy=subgoal["proof_copy"], proof_device=subgoal.get("proof_device"))
     return out
 
 
-def _save_goal(goal):
-    """Write goal 1 back in the current format (drops the template's subgoal_N keys); other goals untouched."""
+def _goal_to_json(goal, now):
+    return {
+        "name": goal["name"],
+        "created_at": goal["created_at"].isoformat(timespec="seconds") if goal["created_at"] else None,
+        "completed": goal["completed"],
+        "current_subgoal": _subgoal_to_json(goal["current"]) if goal["current"] else None,
+        "completed_subgoals": [_subgoal_to_json(s) for s in goal["done"]],
+        "updated_at": now.isoformat(timespec="seconds"),
+    }
+
+
+def export_state():
+    """Goal 1 from the goals secrets file in the sync folder's format, or None: Sync.migrate copies it into this
+    machine's goals_SECRETS.json the first time sync is on."""
+    goal = _goal_from_secrets(_local_raw())
+    return {GOAL_KEY: _goal_to_json(goal, datetime.now())} if goal else None
+
+
+def _save_goal(goal, now=None):
+    """Write goal 1 back. Sync on: into this machine's synced copy (hold locked(LOCK_PATH)). Sync off: into the
+    secrets file in the current format (drops the template's subgoal_N keys); other goals untouched."""
+    if STATE_PATH is not None:
+        raw = read_json(STATE_PATH, {})
+        raw[GOAL_KEY] = _goal_to_json(goal, now or datetime.now())
+        write_json(STATE_PATH, raw)
+        return
     raw = read_json(GOALS_SECRETS_PATH, {})
     old = raw.get(GOAL_KEY) if isinstance(raw.get(GOAL_KEY), dict) else {}
     entry = {k: v for k, v in old.items() if not k.startswith("subgoal_")}
@@ -155,10 +259,20 @@ def create_goal(name, now=None):
     name = name.strip()
     if not name:
         raise ValueError("Type a name for the long-term goal.")
-    with locked(GOALS_SECRETS_PATH):
+    with locked(LOCK_PATH):
         if load_goal() is not None:
             raise ValueError("Long-term goal 1 already exists.")
-        _save_goal({"name": name, "created_at": now, "completed": False, "current": None, "done": []})
+        goal = {"name": name, "created_at": now, "completed": False, "current": None, "done": []}
+        _save_goal(goal, now)
+        if STATE_PATH is not None:
+            # the name also goes in this machine's secrets file, where the hand-written part of the goal lives
+            with locked(GOALS_SECRETS_PATH):
+                raw = read_json(GOALS_SECRETS_PATH, {})
+                entry = raw.get(GOAL_KEY) if isinstance(raw.get(GOAL_KEY), dict) else {}
+                entry.update(name=name, created_at=now.isoformat(timespec="seconds"),
+                             completed=bool(entry.get("completed")))
+                raw[GOAL_KEY] = entry
+                write_json(GOALS_SECRETS_PATH, raw)
     log(f"{GOAL_LABEL} created")
 
 
@@ -178,7 +292,7 @@ def set_subgoal(name, due_date, now=None):
     if due_date > latest_due_date(today):
         raise ValueError(f"The due date can be at most {SUBGOAL_MAX_DAYS} days from today "
                          f"({day_label(latest_due_date(today))}).")
-    with locked(GOALS_SECRETS_PATH):
+    with locked(LOCK_PATH):
         goal = load_goal()
         if goal is None:
             raise ValueError("Create the long-term goal first.")
@@ -186,10 +300,33 @@ def set_subgoal(name, due_date, now=None):
             raise ValueError("This long-term goal is marked completed.")
         if goal["current"] is not None:
             raise ValueError("There's already a current subgoal. It has to be done first.")
-        goal["current"] = {"number": len(goal["done"]) + 1, "name": name, "start_date": today, "due_date": due_date,
-                           "set_at": now, "completed_at": None}
-        _save_goal(goal)
-    log(f"{GOAL_LABEL}: subgoal {len(goal['done']) + 1} set")
+        number = (goal["done"][-1]["number"] if goal["done"] else 0) + 1
+        goal["current"] = {"number": number, "name": name, "start_date": today, "due_date": due_date,
+                           "set_at": now, "updated_at": now, "completed_at": None}
+        _save_goal(goal, now)
+    log(f"{GOAL_LABEL}: subgoal {number} set")
+
+
+def _copy_proof(path, number, now):
+    """Sync on: copy an approved proof image into this machine's goal_proofs_SECRETS/ (so the other machine has
+    it too). Returns the copy's file name, or None (sync off, or the copy failed -- the proof still counts)."""
+    if PROOFS_DIR is None:
+        return None
+    name = f"subgoal_{number}_{now:%Y-%m-%d_%H%M%S}{os.path.splitext(str(path))[1].lower() or '.jpg'}"
+    try:
+        os.makedirs(PROOFS_DIR, exist_ok=True)
+        shutil.copy2(path, os.path.join(PROOFS_DIR, name))
+    except OSError as e:
+        log(f"WARNING: {GOAL_LABEL}: couldn't copy the proof image to the sync folder ({type(e).__name__})")
+        return None
+    return name
+
+
+def proof_image_path(subgoal):
+    """Where a done subgoal's proof image can be opened on this machine: the synced copy if there is one."""
+    if subgoal.get("proof_copy") and subgoal.get("proof_device") and Sync.enabled():
+        return Sync.path_for(subgoal["proof_device"], os.path.join(Sync.GOAL_PROOFS, subgoal["proof_copy"]))
+    return subgoal.get("proof_image")
 
 
 def submit_proof(path, now=None, check=None):
@@ -211,14 +348,16 @@ def submit_proof(path, now=None, check=None):
     if not verdict.approved:
         log(f"{GOAL_LABEL}: subgoal {current['number']} proof not accepted")
         return False, verdict.reason
-    with locked(GOALS_SECRETS_PATH):
+    proof_copy = _copy_proof(path, current["number"], now)
+    with locked(LOCK_PATH):
         goal = load_goal()
         if goal is None or goal["current"] is None or goal["current"]["number"] != current["number"]:
             raise ValueError("The current subgoal changed while the image was being checked.")
-        done = dict(goal["current"], completed_at=now, proof_image=str(path), proof_reason=verdict.reason)
+        done = dict(goal["current"], completed_at=now, updated_at=now, proof_image=str(path),
+                    proof_reason=verdict.reason, proof_copy=proof_copy, proof_device=Sync.DEVICE if proof_copy else None)
         goal["done"].append(done)
         goal["current"] = None
-        _save_goal(goal)
+        _save_goal(goal, now)
     log(f"{GOAL_LABEL}: subgoal {current['number']} done")
     deadline = now + timedelta(hours=NEXT_SUBGOAL_HOURS)
     late = " (after its due date, so the overdue days still count)" if now.date() > current["due_date"] else ""

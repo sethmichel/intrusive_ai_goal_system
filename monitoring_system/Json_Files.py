@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from ctypes import wintypes
 
 from App_Log import log
@@ -32,6 +33,8 @@ _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 WAIT_OBJECT_0 = 0x0
 WAIT_ABANDONED = 0x80
 LOCK_TIMEOUT_MS = 15_000
+REPLACE_TRIES = 10
+REPLACE_RETRY_SECONDS = 0.3
 
 
 class locked:
@@ -77,6 +80,19 @@ def read_json(path, default):
     return data if isinstance(data, type(default)) else default
 
 
+def replace_with_retry(src, dest, tries=REPLACE_TRIES):
+    """os.replace, retried for a moment if the file is in use: Google Drive for desktop briefly opens files in
+    the sync folder (Sync.py) to upload them, which makes Windows refuse the replace."""
+    for attempt in range(tries):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(REPLACE_RETRY_SECONDS)
+
+
 def write_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
@@ -85,7 +101,7 @@ def write_json(path, data):
             json.dump(data, out, indent=2)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(tmp_path, path)
+        replace_with_retry(tmp_path, path)
     except BaseException:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)

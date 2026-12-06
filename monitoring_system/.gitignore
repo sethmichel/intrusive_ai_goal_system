@@ -1,6 +1,47 @@
-data/daily_activity_logs/Daily_Activity_Logs-*.csv
-data/Summarized_Activities.csv*
-data/monthly_summaries/
-data/pending_api_events.jsonl
+client_config.json
+deprecated/server/config.json
+
+# server runtime
+deprecated/server/accountability.db
+deprecated/server/accountability.db-wal
+deprecated/server/accountability.db-shm
+deprecated/server/venv/
+
+# runtime logs (tray, tracker, GUI, event/shutdown logs) -- never commit any log
+*.log
+*.log.*
+logs/
+activity_tracker.log
+gui/gui.log
+computer_app/launcher.log
+
+# computer app runtime
+computer_app/icon.ico
+# ActivityTracker.exe build output (computer_app/build_exe.py)
+computer_app/dist/
+computer_app/build/
+
+# phone app
+deprecated/phone_app/node_modules/
+deprecated/phone_app/.expo/
+
+# monitoring system
+monitoring_system/data
+monitoring_system/extension/build/
+
+# goal system
+deprecated/goal_system/data
+
+# misc
+design_docs/
+CLAUDE.md
+
+# design notes (public repo: keep design docs local)
+v1_design.md
+Notes-structuring_ideas.md
+V1_NOTES.md
+WORK_MODE.md
+IMG_2222.HEIC
+
 __pycache__/
-extension/build/
+.claude/

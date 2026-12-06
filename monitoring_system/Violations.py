@@ -3,6 +3,7 @@ import threading
 from datetime import date, datetime, time as dtime, timedelta
 
 import Discord_Notifier
+import Sync
 from App_Log import log
 from Config import ACCOUNTABILITY_DIR, DIGEST_HOUR, DIGEST_RETRY_SECONDS
 from Json_Files import locked, read_json, write_json
@@ -34,24 +35,37 @@ to your friend without you seeing it. (A push failing never stops the Discord me
 Free pass: a work goal or library-day violation for a day you used your free pass on is dropped
 ("excused") instead of being sent; the pass can only be used on the day itself, so by the report it's final.
 
+The last check before sending: every work goal and library violation in the report is checked again against
+the newest data (Work_Goals.recheck, Library.recheck). If it doesn't hold anymore (the other machine's work
+time or library photo arrived late), it's taken out ("withdrawn", for good) and the phone gets a note; your
+friend never sees it. Nothing waits for that: it's only a recheck of what's already there.
+
 Days are judged from `tracking_start` on: the first full day after v1.6 first ran (install day may already
 be past 3 PM). Violations that aren't about a day (the tracker shut off, update windows) count from install.
 
-File (data/accountability/, gitignored):
+File, in this machine's sync folder (Sync.py), or data/accountability/ when sync is off:
   violations.json  {"tracking_start": date,
                     "violations": [{"key", "section", "text", "day", "occurred_at", "recorded_at", "due_at",
-                                    "excusable_by_pass", "status": waiting|sent|excused, "sent_at"}],
+                                    "excusable_by_pass", "status": waiting|sent|excused|withdrawn, "sent_at"}],
                     "reports": {slot date: {"tried_at", "sent_at", "keys", "why"}},
                     "failure_pushed_on": date}
+Two machines: each records into its own file; everything reads the merged pool (merged_state): violations by
+key (a key recorded anywhere isn't recorded again; sent anywhere = sent), reports by slot (sent anywhere =
+sent), the earliest tracking_start. A machine that changes a violation found in the other machine's file (sent,
+excused, withdrawn) writes its own copy of it. Only one machine sends the report (Sync.can_judge, checked by
+Accountability.py).
 '''
 
-PATH = os.path.join(ACCOUNTABILITY_DIR, "violations.json")
+LOCAL_PATH = os.path.join(ACCOUNTABILITY_DIR, "violations.json")
+PATH = Sync.own_path(Sync.VIOLATIONS, LOCAL_PATH)
 
 WORK = "work"
 LIBRARY = "library"
 GOAL = "goal"
 APP_CLOSED = "app"
 UPDATE_WINDOW = "update"
+SYNC_LATE = "sync_late"  # the other machine's data arrived over a day late (Sync_Checks.py)
+WENT_SILENT = "went_silent"  # the other machine hasn't checked in for a week (Sync_Checks.py)
 
 # report order; each section's intro is your own words from the Discord info file, or the default
 SECTIONS = (
@@ -61,12 +75,18 @@ SECTIONS = (
     (APP_CLOSED, "app_exited_out_message", "The activity tracker was shut off:"),
     (UPDATE_WINDOW, "update_window_mode_message",
      "I opened an update window (it lets me close the activity tracker for a while, to fix it):"),
+    (SYNC_LATE, "synced_late_message",
+     "One of my computers didn't sync its activity tracker data in time (my PC and laptop share it):"),
+    (WENT_SILENT, "went_silent_message",
+     "One of my computers stopped checking in (its activity tracker hasn't run):"),
 )
 LEGACY_INTRO_KEYS = {WORK: Discord_Notifier.LEGACY_MESSAGE_KEY}
 
 WAITING = "waiting"
 SENT = "sent"
 EXCUSED = "excused"
+WITHDRAWN = "withdrawn"  # taken out by the last check before sending (newer data shows it didn't happen)
+STATUS_RANK = {SENT: 4, WITHDRAWN: 3, EXCUSED: 2, WAITING: 1}  # one key on two machines: the most final wins
 # the report's last line: it arrives the morning after, so most of what's in it is about yesterday
 REPORT_TIMING_NOTE = ("(Violations pool together and are all sent at once at 9 AM the next morning, so most "
                       "of these are about yesterday.)")
@@ -105,13 +125,63 @@ def slot_for(now):
 
 
 def load_state():
+    """This machine's own file (the one it writes)."""
     return read_json(PATH, {})
 
 
+def _better(a, b):
+    """Whether copy `a` of a violation beats copy `b` (same key, two machines)."""
+    rank_a, rank_b = STATUS_RANK.get(a.get("status"), 0), STATUS_RANK.get(b.get("status"), 0)
+    if rank_a != rank_b:
+        return rank_a > rank_b
+    return a.get("status") == SENT and str(a.get("sent_at") or "") < str(b.get("sent_at") or "")
+
+
+def merged_state():
+    """Every machine's violations, reports and tracking_start merged (see the top of this file). Don't modify
+    what's returned: parts of it are the other machine's cached data (copy a violation before changing it)."""
+    copies = Sync.read_all(Sync.VIOLATIONS, LOCAL_PATH, {})
+    if len(copies) == 1:
+        return copies[0][1]
+    by_key, reports, starts = {}, {}, []
+    for _, state in copies:
+        for v in state.get("violations", []) if isinstance(state.get("violations"), list) else []:
+            if isinstance(v, dict) and v.get("key"):
+                old = by_key.get(v["key"])
+                if old is None or _better(v, old):
+                    by_key[v["key"]] = v
+        for slot, entry in (state.get("reports") or {}).items() if isinstance(state.get("reports"), dict) else ():
+            if not isinstance(entry, dict):
+                continue
+            old = reports.get(slot)
+            if (old is None or (entry.get("sent_at") and (not old.get("sent_at") or entry["sent_at"] < old["sent_at"]))
+                    or (not old.get("sent_at") and not entry.get("sent_at")
+                        and str(entry.get("tried_at") or "") > str(old.get("tried_at") or ""))):
+                reports[slot] = entry
+        if state.get("tracking_start"):
+            starts.append(str(state["tracking_start"]))
+    merged = {"violations": sorted(by_key.values(), key=lambda v: str(v.get("recorded_at") or "")),
+              "reports": dict(sorted(reports.items()))}
+    if starts:
+        merged["tracking_start"] = min(starts)
+    return merged
+
+
+def _upsert(state, violation):
+    """Put this machine's copy of `violation` into its own `state` (replacing one with the same key)."""
+    violations = state.setdefault("violations", [])
+    for i, v in enumerate(violations):
+        if v.get("key") == violation.get("key"):
+            violations[i] = violation
+            return
+    violations.append(violation)
+
+
 def tracking_start(now=None, create=False):
-    """The first day that's judged. With create=True (the tracker), set it to tomorrow if it isn't set yet."""
+    """The first day that's judged (the earliest any machine has). With create=True (the tracker), set it to
+    tomorrow if no machine has one yet."""
     try:
-        return date.fromisoformat(load_state()["tracking_start"])
+        return date.fromisoformat(merged_state()["tracking_start"])
     except (KeyError, TypeError, ValueError):
         pass
     if not create:
@@ -127,7 +197,7 @@ def tracking_start(now=None, create=False):
 
 
 def has(key):
-    return any(v.get("key") == key for v in load_state().get("violations", []))
+    return any(v.get("key") == key for v in merged_state().get("violations", []))
 
 
 def record(section, key, text, occurred_at, day=None, excusable_by_pass=False, now=None, notify=True):
@@ -136,10 +206,10 @@ def record(section, key, text, occurred_at, day=None, excusable_by_pass=False, n
     now = now or datetime.now()
     due = report_time_after(occurred_at)
     with locked(PATH):
+        if has(key):  # on any machine: a late-arriving duplicate isn't recorded (or pushed) twice
+            return False
         state = load_state()
         violations = state.setdefault("violations", [])
-        if any(v.get("key") == key for v in violations):
-            return False
         violations.append({
             "key": key, "section": section, "text": text,
             "day": (day or occurred_at.date()).isoformat(),
@@ -169,20 +239,20 @@ def _clock(moment):
 def waiting(now=None):
     """Violations not sent yet, oldest first, each with its report time as "due" (datetime)."""
     result = []
-    for v in load_state().get("violations", []):
+    for v in merged_state().get("violations", []):
         if v.get("status") == WAITING:
             result.append(dict(v, due=_parse(v.get("due_at"))))
     return result
 
 
 def recent(limit=60):
-    """The most recent violations (any status), newest first."""
-    return list(reversed(load_state().get("violations", [])))[:limit]
+    """The most recent violations (any status, every machine), newest first."""
+    return list(reversed(merged_state().get("violations", [])))[:limit]
 
 
 def last_report():
-    """(slot date, entry) of the latest report that was sent or tried, or (None, None)."""
-    reports = load_state().get("reports", {})
+    """(slot date, entry) of the latest report that was sent or tried (by any machine), or (None, None)."""
+    reports = merged_state().get("reports", {})
     if not reports:
         return None, None
     slot = max(reports)
@@ -216,15 +286,30 @@ def send_due_report(now=None, send=None, push=None):
         _send_lock.release()
 
 
+def _recheck(violation, now):
+    """The violation's text if it still holds (maybe updated with newer numbers), None if it doesn't."""
+    try:
+        if violation.get("section") == WORK:
+            from Work_Goals import recheck  # here: Work_Goals imports this module
+        elif violation.get("section") == LIBRARY:
+            from Library import recheck
+        else:
+            return violation.get("text")
+        return recheck(violation, now)
+    except Exception as e:  # a bug in a recheck must never lose a violation
+        log(f"WARNING: recheck of a violation failed ({type(e).__name__}: {e}); it's sent as it was")
+        return violation.get("text")
+
+
 def _send_due_report(now, send, push):
     from Work_Goals import free_pass_days  # here, not at the top: Work_Goals imports this module
     slot = slot_for(now).isoformat()
+    withdrawn = []
     with locked(PATH):
-        state = load_state()
-        reports = state.setdefault("reports", {})
-        report = reports.get(slot, {})
+        merged = merged_state()
+        report = merged.get("reports", {}).get(slot, {})
         if report.get("sent_at"):
-            return False
+            return False  # sent already (by this machine or the other one)
         tried = _parse(report.get("tried_at"))
         if tried is not None and (now - tried).total_seconds() < DIGEST_RETRY_SECONDS:
             return False
@@ -232,24 +317,42 @@ def _send_due_report(now, send, push):
         if tried is None and next_slot - now < timedelta(seconds=HOLD_BEFORE_NEXT_SECONDS):
             return False  # the next report is close: this backlog goes out with it, as one message
         passes = {d.isoformat() for d in free_pass_days()}
-        due = []
-        for v in state.get("violations", []):
+        state = load_state()
+        due, changed = [], False
+        for v in merged.get("violations", []):
             if v.get("status") != WAITING or (_parse(v.get("due_at")) or now) > now:
                 continue
             if v.get("excusable_by_pass") and v.get("day") in passes:
-                v["status"] = EXCUSED
+                _upsert(state, dict(v, status=EXCUSED))
+                changed = True
                 log(f"violation excused by the free pass: {v.get('text')}")
                 continue
+            text = _recheck(v, now)  # the last check: newer data (the other machine's) may undo it
+            if text is None:
+                _upsert(state, dict(v, status=WITHDRAWN, withdrawn_at=_iso(now)))
+                changed = True
+                withdrawn.append(v.get("text", ""))
+                log(f"violation withdrawn before the report, newer data shows it didn't happen: {v.get('text')}")
+                continue
+            if text != v.get("text"):
+                v = dict(v, text=text)
+                _upsert(state, v)
             due.append(v)
-        if not due:
-            write_json(PATH, state)  # keeps any excusals
-            return False
-        text = build_report(due, now)
-        keys = [v["key"] for v in due]
-        # recorded before sending, so two checks can't both send it (a crash mid-send retries later)
-        reports[slot] = {"tried_at": _iso(now), "sent_at": None, "keys": keys, "why": ""}
-        state["reports"] = dict(sorted(reports.items())[-120:])
-        write_json(PATH, state)
+        if due:
+            text = build_report(due, now)
+            keys = [v["key"] for v in due]
+            # recorded before sending, so two checks can't both send it (a crash mid-send retries later)
+            reports = state.setdefault("reports", {})
+            reports[slot] = {"tried_at": _iso(now), "sent_at": None, "keys": keys, "why": ""}
+            state["reports"] = dict(sorted(reports.items())[-120:])
+        if due or changed:  # not every minute for nothing: in the sync folder each write is a Drive upload
+            write_json(PATH, state)
+
+    if withdrawn:
+        push("Taken out of your friend's report before it was sent (the newest data shows it didn't happen):\n"
+             + "\n".join(f"- {t}" for t in withdrawn))
+    if not due:
+        return False
 
     ok, why = send(text)  # outside the lock: the network can take a while
 
@@ -260,10 +363,8 @@ def _send_due_report(now, send, push):
         push_failure = False
         if ok:
             report["sent_at"] = _iso(datetime.now())
-            sent = set(keys)
-            for v in state.get("violations", []):
-                if v.get("key") in sent and v.get("status") == WAITING:
-                    v["status"], v["sent_at"] = SENT, report["sent_at"]
+            for v in due:
+                _upsert(state, dict(v, status=SENT, sent_at=report["sent_at"]))
         elif state.get("failure_pushed_on") != now.date().isoformat():
             state["failure_pushed_on"] = now.date().isoformat()
             push_failure = True

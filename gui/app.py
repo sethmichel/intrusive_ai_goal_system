@@ -25,6 +25,8 @@ import Claude_Vision
 import Discord_Notifier
 import Library
 import Long_Term_Goals
+import Sync
+import Sync_Checks
 import Update_Window
 import Violations
 import Work_Goals
@@ -57,8 +59,9 @@ from the top bar:
                     (monitoring_system/Work_Goals.py, Library.py).
   - Friend Reports: every violation (waiting for the 9 AM report, sent, or excused) and the last report
                     (monitoring_system/Violations.py), plus recent update windows.
-The top bar also shows today's work mode time, an open update window, and, on the far right, the work mode
-button: it starts work mode right away, or (while it's on) asks the tracker to open its "end work mode?"
+The top bar also shows today's work mode time (both machines'), when the other machine last synced (two-machine
+sync, monitoring_system/Sync.py: every screen shows both machines' data merged), an open update window, and, on
+the far right, the work mode button: it starts work mode right away, or (while it's on) asks the tracker to open its "end work mode?"
 friction window. Work mode itself runs in the tracker (monitoring_system/Work_Mode.py); this window only
 talks to it over the tracker's localhost server, so the button is disabled while the tracker isn't running.
 Claude checks (photos, proof images) run on a background thread so the window stays responsive.
@@ -136,6 +139,42 @@ def clock(moment):
 def when_label(moment, today):
     """'3:05 PM' today, 'Wed 12/3 3:05 PM' otherwise."""
     return clock(moment) if moment.date() == today else f"{day_label(moment.date())} {clock(moment)}"
+
+
+def ago(seconds):
+    """'just now', '12 min ago', '3 h ago', '2 days ago'"""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60} min ago"
+    if seconds < 48 * 3600:
+        return f"{seconds // 3600} h ago"
+    return f"{seconds // 86400} days ago"
+
+
+def sync_status(now):
+    """(text, warning?) for the top bar: when the other machine last synced, or that sync is off."""
+    if not Sync.enabled():
+        return "Sync off", False
+    others = Sync.peers()
+    if not others:
+        return "Sync on · no other computer yet", False
+    parts, warning = [], False
+    for device in others:
+        name = Sync.label(device)
+        name = name[0].upper() + name[1:]
+        last = Sync.last_alive(device)
+        if last is None:
+            parts.append(f"{name} hasn't synced yet")
+            continue
+        silent_days = Sync_Checks.silent_warning_level(device, now)
+        if silent_days is not None:
+            warning = True
+            parts.append(f"{name} last synced {silent_days} days ago: turn it on")
+        else:
+            parts.append(f"{name} last synced {ago((now - last).total_seconds())}")
+    return " · ".join(parts), warning
 
 
 def parse_iso(text):
@@ -899,6 +938,8 @@ class FriendReportsScreen(ttk.Frame):
         Violations.GOAL: "Long-term goal",
         Violations.APP_CLOSED: "Tracker closed",
         Violations.UPDATE_WINDOW: "Update window",
+        Violations.SYNC_LATE: "Synced late",
+        Violations.WENT_SILENT: "Computer silent",
     }
     EXPLANATION = ("Each of these is pushed to your phone when it's recorded. Everything waiting goes to your friend "
                    "in one Discord message at 9 AM (or the first time the tracker runs after that), and that message "
@@ -968,6 +1009,8 @@ class FriendReportsScreen(ttk.Frame):
                 text, tag = (f"Sent {when_label(sent, today)}" if sent else "Sent"), ()
             elif status == Violations.EXCUSED:
                 text, tag = "Excused (free pass)", ("muted",)
+            elif status == Violations.WITHDRAWN:
+                text, tag = "Withdrawn (newer data)", ("muted",)
             elif v.get("excusable_by_pass") and day in passes:
                 text, tag = "Excused by the free pass", ("muted",)
             else:
@@ -1011,6 +1054,8 @@ class App(tk.Tk):
         ttk.Button(top_bar, text="Friend Reports", command=self.show_reports).pack(side="left", padx=(8, 0))
         self.work_time_label = ttk.Label(top_bar, style="CategoryTime.TLabel")
         self.work_time_label.pack(side="left", padx=(16, 0))
+        self.sync_label = ttk.Label(top_bar, style="Muted.TLabel")
+        self.sync_label.pack(side="left", padx=(16, 0))
         self.top_bar = top_bar
         # shown under the top bar only while an update window is open
         self.update_banner = tk.Label(self, bg=COLOR_WARNING, fg="white", anchor="w", padx=14, pady=4,
@@ -1037,6 +1082,8 @@ class App(tk.Tk):
 
     def _poll_status(self):
         self._apply_status(tracker_request("/work_mode/status"))
+        text, warning = sync_status(datetime.now())
+        self.sync_label.configure(text=text, style="Warning.TLabel" if warning else "Muted.TLabel")
         current = Update_Window.open_window()
         if current:
             self.update_banner.configure(text=f"Update window open until {clock(current['end'])}: the tracker may be "
@@ -1170,6 +1217,10 @@ def main():
     if lock is None:
         focus_existing_window()
         return
+    try:
+        Sync.migrate()  # normally the tracker did this already; never write synced files before it
+    except Exception:
+        log_error("sync: copying the local data into the sync folder failed", *sys.exc_info())
     try:
         App().mainloop()
     except Exception:

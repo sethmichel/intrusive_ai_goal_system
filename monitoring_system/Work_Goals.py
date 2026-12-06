@@ -2,6 +2,7 @@ import os
 import re
 from datetime import date, datetime, time as dtime, timedelta
 
+import Sync
 import Violations
 from App_Log import log
 from Config import (
@@ -37,14 +38,25 @@ Rules (enforced here, not just in the GUI):
 Days are judged from Violations.tracking_start() on, DAY_JUDGE_DELAY_SECONDS after midnight (work mode's
 midnight save happens first).
 
-Files (data/work_mode/, gitignored; written by the GUI):
-  work_goals.json   {"YYYY-MM-DD": {"seconds": int, "set_at": iso, "library": bool, "library_set_at": iso}}
-                    (a day can have only the library part)
+Files (written by the GUI), in this machine's sync folder (Sync.py), or data/work_mode/ when sync is off:
+  work_goals.json   {"YYYY-MM-DD": {"seconds": int, "set_at": iso, "library": bool, "library_set_at": iso,
+                                    "library_changed_at": iso}}   (a day can have only the library part)
   free_passes.json  {"used": [{"day": "YYYY-MM-DD", "used_at": iso}]}
+
+Two machines (Sync.py): each writes only its own files; everything here reads both, merged, and the rules above
+are checked against the merged view (the laptop can't change a goal the PC already set for today):
+  - a day's goal: if one was set before the day started, the latest of those (tomorrow's goal can be changed);
+    otherwise the earliest one set on the day itself (today's is locked once set)
+  - a library day: the latest switch on/off made before the day started; on the day itself it can only be
+    switched on, and the earliest switch-on counts
+  - free passes: every machine's used days; if two were used within FREE_PASS_COOLDOWN_DAYS (both machines
+    offline), the earliest counts and the other is ignored
 '''
 
-GOALS_PATH = os.path.join(WORK_MODE_DIR, "work_goals.json")
-PASSES_PATH = os.path.join(WORK_MODE_DIR, "free_passes.json")
+LOCAL_GOALS_PATH = os.path.join(WORK_MODE_DIR, "work_goals.json")
+LOCAL_PASSES_PATH = os.path.join(WORK_MODE_DIR, "free_passes.json")
+GOALS_PATH = Sync.own_path(Sync.WORK_GOALS, LOCAL_GOALS_PATH)
+PASSES_PATH = Sync.own_path(Sync.FREE_PASSES, LOCAL_PASSES_PATH)
 
 MET = "met"
 MISSED = "missed"
@@ -97,27 +109,73 @@ def _parse_time(text):
         return None
 
 
-def load_plans():
-    """{date: {"seconds": int or None, "set_at": datetime or None, "library": bool, "library_set_at": datetime or None}}"""
-    plans = {}
-    for day, entry in read_json(GOALS_PATH, {}).items():
-        try:
-            d = date.fromisoformat(day)
-        except ValueError:
-            continue
-        if not isinstance(entry, dict):
-            continue
+def _merge_goal(entries, day_start):
+    """(seconds, set_at) from every machine's entry for one day (rules at the top of this file)."""
+    candidates = []
+    for entry in entries:
         try:
             seconds = int(entry["seconds"]) if entry.get("seconds") is not None else None
         except (TypeError, ValueError):
-            seconds = None
-        plans[d] = {
-            "seconds": seconds,
-            "set_at": _parse_time(entry.get("set_at")),
-            "library": bool(entry.get("library")),
-            "library_set_at": _parse_time(entry.get("library_set_at")),
-        }
+            continue
+        if seconds is not None:
+            candidates.append((_parse_time(entry.get("set_at")), seconds))
+    if not candidates:
+        return None, None
+    before = [c for c in candidates if c[0] is not None and c[0] < day_start]
+    if before:
+        return max(before, key=lambda c: c[0])[::-1]
+    return min(candidates, key=lambda c: c[0] or datetime.max)[::-1]
+
+
+def _merge_library(entries, day_start):
+    """(is a library day, when it was switched on) from every machine's entry for one day."""
+    changes = []  # (when, on, switched on at)
+    for entry in entries:
+        on = bool(entry.get("library"))
+        set_at = _parse_time(entry.get("library_set_at"))
+        when = _parse_time(entry.get("library_changed_at")) or set_at
+        if when is not None or on:
+            changes.append((when, on, set_at))
+    before = [c for c in changes if c[0] is not None and c[0] < day_start]
+    on, set_at = False, None
+    if before:
+        _, on, set_at = max(before, key=lambda c: c[0])
+    if not on:
+        on_the_day = [c for c in changes if c[1] and c not in before]
+        if on_the_day:
+            on = True
+            set_at = min(on_the_day, key=lambda c: c[2] or c[0] or datetime.max)[2]
+    return on, set_at if on else None
+
+
+def load_plans():
+    """{date: {"seconds": int or None, "set_at": datetime or None, "library": bool, "library_set_at": datetime or None}}
+    merged from every machine's copy."""
+    by_day = {}
+    for _, raw in Sync.read_all(Sync.WORK_GOALS, LOCAL_GOALS_PATH, {}):
+        for day, entry in raw.items():
+            try:
+                d = date.fromisoformat(day)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                by_day.setdefault(d, []).append(entry)
+    plans = {}
+    for d, entries in by_day.items():
+        day_start = datetime.combine(d, dtime.min)
+        seconds, set_at = _merge_goal(entries, day_start)
+        library, library_set_at = _merge_library(entries, day_start)
+        plans[d] = {"seconds": seconds, "set_at": set_at, "library": library, "library_set_at": library_set_at}
     return plans
+
+
+def _update_own_entry(day, changes):
+    """Write `changes` into this machine's entry for `day` (hold locked(GOALS_PATH))."""
+    raw = read_json(GOALS_PATH, {})
+    entry = raw.get(day.isoformat()) if isinstance(raw.get(day.isoformat()), dict) else {}
+    entry.update(changes)
+    raw[day.isoformat()] = entry
+    write_json(GOALS_PATH, raw)
 
 
 def load_goals():
@@ -159,11 +217,7 @@ def set_goal(day, hours, now=None):
         allowed, reason = can_set_goal(day, now)
         if not allowed:
             raise ValueError(reason)
-        raw = read_json(GOALS_PATH, {})
-        entry = raw.get(day.isoformat()) if isinstance(raw.get(day.isoformat()), dict) else {}
-        entry.update({"seconds": round(hours * 3600), "set_at": now.isoformat(timespec="seconds")})
-        raw[day.isoformat()] = entry
-        write_json(GOALS_PATH, raw)
+        _update_own_entry(day, {"seconds": round(hours * 3600), "set_at": now.isoformat(timespec="seconds")})
 
 
 def can_set_library(day, on, now):
@@ -190,24 +244,31 @@ def set_library_day(day, on, now=None):
         allowed, reason = can_set_library(day, on, now)
         if not allowed:
             raise ValueError(reason)
-        raw = read_json(GOALS_PATH, {})
-        entry = raw.get(day.isoformat()) if isinstance(raw.get(day.isoformat()), dict) else {}
-        entry["library"] = bool(on)
-        entry["library_set_at"] = now.isoformat(timespec="seconds") if on else None
-        raw[day.isoformat()] = entry
-        write_json(GOALS_PATH, raw)
+        stamp = now.isoformat(timespec="seconds")
+        _update_own_entry(day, {"library": bool(on), "library_set_at": stamp if on else None,
+                                "library_changed_at": stamp})
     log(f"library day {'set' if on else 'removed'} for {day.isoformat()}")
 
 
 # ── free pass ──
 
 def free_pass_days():
+    """Every day a free pass was used on, on any machine. Two within FREE_PASS_COOLDOWN_DAYS (used on both
+    machines while they were offline): the earlier counts, the later is ignored."""
+    used = set()
+    for _, raw in Sync.read_all(Sync.FREE_PASSES, LOCAL_PASSES_PATH, {}):
+        entries = raw.get("used", [])
+        for entry in entries if isinstance(entries, list) else []:
+            try:
+                used.add(date.fromisoformat(entry["day"]))
+            except (KeyError, TypeError, ValueError):
+                continue
     days = set()
-    for entry in read_json(PASSES_PATH, {}).get("used", []):
-        try:
-            days.add(date.fromisoformat(entry["day"]))
-        except (KeyError, TypeError, ValueError):
-            continue
+    last = None
+    for day in sorted(used):
+        if last is None or day >= last + timedelta(days=FREE_PASS_COOLDOWN_DAYS):
+            days.add(day)
+            last = day
     return days
 
 
@@ -292,25 +353,64 @@ def judge(now=None, worked=None):
     day = max(start, now.date() - timedelta(days=JUDGE_LOOKBACK_DAYS))
     while day <= last_finished:
         midnight_after = datetime.combine(day + timedelta(days=1), dtime.min)
-        result = day_result(day, goals, worked, now.date(), start, passes)
-        if result in BAD_RESULTS:
-            if result == NO_GOAL:
-                text = f"{day_label(day)}: I didn't set a work goal"
-            else:
-                text = (f"{day_label(day)}: I missed my work goal "
-                        f"({format_hm(worked.get(day, 0.0))} of {format_hm(goals[day])} done)")
-            Violations.record(Violations.WORK, f"work-goal-{day.isoformat()}", text, midnight_after, day=day,
+        text = _goal_violation(day, goals, worked, now.date(), start, passes)
+        if text:
+            Violations.record(Violations.WORK, f"{GOAL_KEY_PREFIX}{day.isoformat()}", text, midnight_after, day=day,
                               excusable_by_pass=True, now=now)
-        window_start = day - timedelta(days=LONG_WORK_DAY_WINDOW_DAYS - 1)
-        if window_start >= start:
-            window = [window_start + timedelta(days=i) for i in range(LONG_WORK_DAY_WINDOW_DAYS)]
-            if not any(is_long_day(d, worked) for d in window):
-                most = max(worked.get(d, 0.0) for d in window)
-                text = (f"{day_label(day)}: no {LONG_WORK_DAY_HOURS}-hour work day in the {LONG_WORK_DAY_WINDOW_DAYS} "
-                        f"days {day_label(window_start)} to {day_label(day)} (the most was {format_hm(most)})")
-                Violations.record(Violations.WORK, f"long-day-{day.isoformat()}", text, midnight_after, day=day,
-                                  now=now)
+        text = _long_day_violation(day, worked, start)
+        if text:
+            Violations.record(Violations.WORK, f"{LONG_DAY_KEY_PREFIX}{day.isoformat()}", text, midnight_after,
+                              day=day, now=now)
         day += timedelta(days=1)
+
+
+GOAL_KEY_PREFIX = "work-goal-"
+LONG_DAY_KEY_PREFIX = "long-day-"
+
+
+def _goal_violation(day, goals, worked, today, start, passes):
+    """The violation text for a finished day's goal, or None if it was met (or isn't judged)."""
+    result = day_result(day, goals, worked, today, start, passes)
+    if result == NO_GOAL:
+        return f"{day_label(day)}: I didn't set a work goal"
+    if result == MISSED:
+        return (f"{day_label(day)}: I missed my work goal "
+                f"({format_hm(worked.get(day, 0.0))} of {format_hm(goals[day])} done)")
+    return None
+
+
+def _long_day_violation(day, worked, start):
+    """The violation text if the LONG_WORK_DAY_WINDOW_DAYS days ending on `day` had no long day, else None."""
+    window_start = day - timedelta(days=LONG_WORK_DAY_WINDOW_DAYS - 1)
+    if start is None or window_start < start:
+        return None
+    window = [window_start + timedelta(days=i) for i in range(LONG_WORK_DAY_WINDOW_DAYS)]
+    if any(is_long_day(d, worked) for d in window):
+        return None
+    most = max(worked.get(d, 0.0) for d in window)
+    return (f"{day_label(day)}: no {LONG_WORK_DAY_HOURS}-hour work day in the {LONG_WORK_DAY_WINDOW_DAYS} "
+            f"days {day_label(window_start)} to {day_label(day)} (the most was {format_hm(most)})")
+
+
+def recheck(violation, now):
+    """The last check before the friend's report (Violations.py): does a work violation still hold with the
+    newest data from both machines? Returns its (possibly updated) text, None if it doesn't hold anymore, or
+    the old text for anything this module didn't record. (Free passes are handled by the report itself.)"""
+    key = violation.get("key", "")
+    for prefix in (GOAL_KEY_PREFIX, LONG_DAY_KEY_PREFIX):
+        if key.startswith(prefix):
+            try:
+                day = date.fromisoformat(key[len(prefix):])
+            except ValueError:
+                return violation.get("text")
+            break
+    else:
+        return violation.get("text")
+    worked = worked_seconds_by_day()
+    start = Violations.tracking_start(now)
+    if key.startswith(GOAL_KEY_PREFIX):
+        return _goal_violation(day, load_goals(), worked, now.date(), start, ())
+    return _long_day_violation(day, worked, start)
 
 
 def rules_text():

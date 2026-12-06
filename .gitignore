@@ -26,13 +26,16 @@ deprecated/phone_app/node_modules/
 deprecated/phone_app/.expo/
 
 # monitoring system
-monitoring_system/data
+monitoring_system/data/
+monitoring_system/extension/build/
 
 # goal system
 deprecated/goal_system/data
 
 # misc
 design_docs/
+# CLAUDE.md files (any folder) stay local: they describe too much
+CLAUDE.md
 # design notes (public repo: keep design docs local)
 v1_design.md
 Notes-structuring_ideas.md
@@ -42,3 +45,22 @@ IMG_2222.HEIC
 
 __pycache__/
 .claude/
+
+# safety nets: secrets, data, big/binary files never go to the public repo
+*_SECRETS*
+Secrets/
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+*.csv
+*.jsonl
+*.exe
+*.zip
+*.HEIC
+*.heic
+*.jpg
+*.jpeg
+*.png
+*.mp4

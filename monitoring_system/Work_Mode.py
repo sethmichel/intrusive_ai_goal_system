@@ -7,7 +7,9 @@ import traceback
 from datetime import date, datetime, time as dtime, timedelta
 
 import Camera
+import Sync
 from App_Log import log
+from Json_Files import replace_with_retry
 from Config import (
     CAMERA_FIX_SECONDS,
     CAMERA_RECHECK_SECONDS,
@@ -56,14 +58,19 @@ Inactivity (only while a session runs and isn't paused):
   the time since your last activity.
 
 Time is logged per day, split at midnight (a session from 11pm to 1am is 1h on each day):
-  data/work_mode/work_mode_time.csv      one row per stretch of counted time: date,start,end,seconds,session
-  data/work_mode/work_mode_sessions.csv  one row per session: session,start,end,worked_seconds,
-                                         idle_seconds_not_counted,end_reason
+  work_mode_time.csv      one row per stretch of counted time: date,start,end,seconds,session
+  work_mode_sessions.csv  one row per session: session,start,end,worked_seconds,idle_seconds_not_counted,end_reason
+in this machine's sync folder (Sync.py), or data/work_mode/ when sync is off. A day's total is every machine's
+time added up, except that time work mode ran on both machines at once counts once (the overlap of their
+start-end stretches is taken off).
 '''
 
-STATE_PATH = os.path.join(WORK_MODE_DIR, "work_mode_state.json")
-TIME_LOG_PATH = os.path.join(WORK_MODE_DIR, "work_mode_time.csv")
-SESSIONS_PATH = os.path.join(WORK_MODE_DIR, "work_mode_sessions.csv")
+STATE_PATH = os.path.join(WORK_MODE_DIR, "work_mode_state.json")  # live state: always local
+# the time logs are synced (Sync.py): this machine writes its own copy, worked_seconds_by_day() reads every copy
+LOCAL_TIME_LOG_PATH = os.path.join(WORK_MODE_DIR, "work_mode_time.csv")
+TIME_LOG_PATH = Sync.own_path(Sync.TIME_LOG, LOCAL_TIME_LOG_PATH)
+SESSIONS_PATH = Sync.own_path(Sync.SESSIONS, os.path.join(WORK_MODE_DIR, "work_mode_sessions.csv"))
+PEER_ROW_TOLERANCE_SECONDS = 2  # another machine's row whose seconds don't match its start/end is half-downloaded
 TIME_COLUMNS = ["date", "start", "end", "seconds", "session"]
 SESSION_COLUMNS = ["session", "start", "end", "worked_seconds", "idle_seconds_not_counted", "end_reason"]
 
@@ -101,21 +108,28 @@ def _write_json_atomic(path, data):
             json.dump(data, out, indent=2)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(tmp_path, path)
+        replace_with_retry(tmp_path, path)
     except BaseException:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         raise
 
 
-def _append_csv(path, columns, rows):
+def _append_csv(path, columns, rows, tries=10):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    new_file = not os.path.exists(path)
-    with open(path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if new_file:
-            writer.writerow(columns)
-        writer.writerows(rows)
+    for attempt in range(tries):
+        new_file = not os.path.exists(path)
+        try:
+            with open(path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                if new_file:
+                    writer.writerow(columns)
+                writer.writerows(rows)
+            return
+        except PermissionError:  # Google Drive uploading the file in the sync folder; try again in a moment
+            if attempt == tries - 1:
+                raise
+            threading.Event().wait(0.3)
 
 
 def split_at_midnight(start, end):
@@ -129,32 +143,87 @@ def split_at_midnight(start, end):
     return pieces
 
 
-_time_cache = {"key": None, "totals": {}}
+_time_cache = {"key": None, "rows": {}, "totals": {}}
 _time_cache_lock = threading.Lock()
 
 
-def worked_seconds_by_day():
-    """{date: seconds} of counted work mode time from the time log (finished stretches only -- a
-    stretch still running is added by WorkMode.status()). Cached until the file changes."""
+def _read_time_log(path, peer):
+    """{date: [(start or None, end or None, seconds)]} from one machine's time log. Another machine's rows must
+    have a start/end that match their seconds (a half-downloaded last row is skipped)."""
+    rows = {}
     try:
-        stat = os.stat(TIME_LOG_PATH)
-    except OSError:
-        return {}
-    key = (stat.st_mtime_ns, stat.st_size)
-    with _time_cache_lock:
-        if _time_cache["key"] == key:
-            return dict(_time_cache["totals"])
-        totals = {}
-        with open(TIME_LOG_PATH, "r", newline="", encoding="utf-8") as f:
+        with open(path, "r", newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 try:
                     day = date.fromisoformat(row["date"])
                     seconds = float(row["seconds"])
                 except (KeyError, TypeError, ValueError):
                     continue
-                totals[day] = totals.get(day, 0.0) + seconds
-        _time_cache["key"], _time_cache["totals"] = key, totals
-        return dict(totals)
+                start, end = _parse(row.get("start")), _parse(row.get("end"))
+                if peer and (start is None or end is None
+                             or abs((end - start).total_seconds() - seconds) > PEER_ROW_TOLERANCE_SECONDS):
+                    continue
+                rows.setdefault(day, []).append((start, end, seconds))
+    except (OSError, UnicodeDecodeError, csv.Error):
+        if not peer:
+            raise
+    return rows
+
+
+def _union_seconds(intervals):
+    total, current_start, current_end = 0.0, None, None
+    for start, end in sorted(intervals):
+        if current_end is None or start > current_end:
+            if current_end is not None:
+                total += (current_end - current_start).total_seconds()
+            current_start, current_end = start, end
+        else:
+            current_end = max(current_end, end)
+    if current_end is not None:
+        total += (current_end - current_start).total_seconds()
+    return total
+
+
+def _day_total(by_machine):
+    """One day's counted seconds from {machine: [(start, end, seconds)]}: every row's seconds, minus the time
+    two machines' stretches overlap (counted once). One machine: exactly its sum, as before sync."""
+    total = sum(seconds for rows in by_machine.values() for _, _, seconds in rows)
+    if sum(1 for rows in by_machine.values() if rows) < 2:
+        return total
+    spans = {m: [(s, e) for s, e, _ in rows if s is not None and e is not None and e > s]
+             for m, rows in by_machine.items()}
+    each = sum(_union_seconds(intervals) for intervals in spans.values())
+    together = _union_seconds([span for intervals in spans.values() for span in intervals])
+    return max(0.0, total - (each - together))
+
+
+def worked_seconds_by_day(live=None):
+    """{date: seconds} of counted work mode time from every machine's time log (finished stretches only). `live`
+    = (start, now) adds this machine's stretch that's still running (WorkMode does). Cached until a file
+    changes, so it's cheap to call often."""
+    paths = Sync.all_paths(Sync.TIME_LOG, LOCAL_TIME_LOG_PATH)
+    stats = []
+    for device, path in paths:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        stats.append((device, path, stat.st_mtime_ns, stat.st_size))
+    key = tuple(stats)
+    with _time_cache_lock:
+        if _time_cache["key"] != key:
+            by_day = {}
+            for device, path, _, _ in stats:
+                for day, rows in _read_time_log(path, peer=device != Sync.DEVICE).items():
+                    by_day.setdefault(day, {})[device] = rows
+            _time_cache.update(key=key, rows=by_day, totals={day: _day_total(m) for day, m in by_day.items()})
+        totals = dict(_time_cache["totals"])
+        if live is not None and live[0] < live[1]:
+            for day, start, end in split_at_midnight(*live):
+                machines = {m: list(rows) for m, rows in _time_cache["rows"].get(day, {}).items()}
+                machines.setdefault(Sync.DEVICE, []).append((start, end, (end - start).total_seconds()))
+                totals[day] = _day_total(machines)
+        return totals
 
 
 def _load_state():
@@ -561,11 +630,10 @@ class WorkMode:
     # ── status for the GUI ──
 
     def _today_seconds(self, now):
-        total = worked_seconds_by_day().get(now.date(), 0.0)
+        """Today's counted time on every machine, the stretch running here included."""
         start = _parse(self._state.get("segment_start"))
-        if start:
-            total += max(0.0, (now - max(start, datetime.combine(now.date(), dtime.min))).total_seconds())
-        return total
+        live = (max(start, datetime.combine(now.date(), dtime.min)), now) if start else None
+        return worked_seconds_by_day(live).get(now.date(), 0.0)
 
     def _session_seconds(self, now):
         if not self._state.get("active"):

@@ -5,11 +5,13 @@ from datetime import datetime
 
 import Library
 import Long_Term_Goals
+import Sync
+import Sync_Checks
 import Update_Window
 import Violations
 import Work_Goals
 from App_Log import log
-from Config import SUBGOAL_REMINDER_SECONDS, VISION_RETRY_SECONDS
+from Config import SUBGOAL_REMINDER_SECONDS, SYNC_STATUS_SECONDS, VISION_RETRY_SECONDS
 from Gui_Launcher import open_gui
 from Work_Goals import day_label, hour_label
 
@@ -25,6 +27,10 @@ the tracker's side of v1.6's accountability rules, run from Computer_Tracker.py:
          subgoal" reminder (every SUBGOAL_REMINDER_SECONDS while none is set)
       4. re-asks Claude about library photos it couldn't check yet
       5. sends the friend's report when it's due (Violations.send_due_report)
+Two machines (Sync.py): every run also writes this machine's status.json (at most every SYNC_STATUS_SECONDS)
+and, that often, looks at the other machine (Sync_Checks.check: "synced late" / "went silent", with popups for
+the warnings). Steps 2 and 5 run only on the lead machine, after the startup wait (Sync.can_judge); the popups,
+photo retries (each machine its own photos), kill detection and update windows run on every machine.
 Popups go through Tracker_UI. A popup key shown once isn't shown again this run (a restart shows a still-open
 request again, which is fine).
 '''
@@ -46,6 +52,8 @@ class Accountability:
         self._shown = set()             # popup keys already shown this run
         self._last_subgoal_reminder = None
         self._last_retry = 0.0
+        self._last_sync_check = None
+        self._judging = None  # whether this machine judged last time (logged when it changes)
         Violations.set_listener(self._on_violation)
 
     # ── popups ──
@@ -82,14 +90,18 @@ class Accountability:
     def _work(self):
         try:
             now = datetime.now()
+            Sync.write_status(now)
             for end in Update_Window.take_ended(now):
                 self.ui.call(self.ui.show_message, "Update window over",
                              f"The update window ended at {_clock(end)}. From now on the tracker has to keep running.")
-            for judge in (Work_Goals.judge, Library.judge, Long_Term_Goals.judge):
-                try:
-                    judge(now)
-                except Exception:
-                    log(f"WARNING: {judge.__module__}.judge failed:\n{traceback.format_exc()}")
+            judging = Sync.can_judge(now)
+            self._log_judging(judging, now)
+            if judging:
+                for judge in (Work_Goals.judge, Library.judge, Long_Term_Goals.judge):
+                    try:
+                        judge(now)
+                    except Exception:
+                        log(f"WARNING: {judge.__module__}.judge failed:\n{traceback.format_exc()}")
             self.flush_popups()
             self._library_popups(now)
             self._subgoal_reminder(now)
@@ -97,11 +109,41 @@ class Accountability:
                 self._last_retry = time.monotonic()
                 for status, message in Library.retry_pending(now):
                     self.ui.call(self.ui.show_message, "Library photo", message)
-            Violations.send_due_report(now)
+            self._sync_checks(now)
+            if judging:
+                Violations.send_due_report(now)
         except Exception:
             log(f"WARNING: accountability check failed:\n{traceback.format_exc()}")
         finally:
             self._running.release()
+
+    # ── two machines ──
+
+    def _log_judging(self, judging, now):
+        if judging == self._judging:
+            return
+        self._judging = judging
+        if judging:
+            log("sync: this machine judges the rules and sends the friend's report" if Sync.peers() else
+                "accountability: judging the rules and sending the friend's report")
+        elif not Sync.settled(now):
+            log("sync: waiting for the other machine's newest files before judging (startup wait)")
+        else:
+            log("sync: the PC is running, so it judges the rules and sends the friend's report")
+
+    def _sync_checks(self, now):
+        """Every SYNC_STATUS_SECONDS: is the other machine syncing / checking in?"""
+        if not Sync.peers():
+            return
+        if self._last_sync_check is not None and time.monotonic() - self._last_sync_check < SYNC_STATUS_SECONDS:
+            return
+        self._last_sync_check = time.monotonic()
+        try:
+            for text in Sync_Checks.check(now):
+                self.ui.call(self.ui.show_message, "Your other computer", text)
+        except Exception:
+            log(f"WARNING: sync check failed:\n{traceback.format_exc()}")
+        self.flush_popups()
 
     # ── library ──
 

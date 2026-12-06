@@ -11,7 +11,7 @@
 #                                           and only starts the tracker if it isn't running (--watchdog). Startup
 #                                           apps in Task Manager can't switch it off; disabling it needs admin.
 #                                         - keeps the Start menu shortcut
-#                                         Also set LOCKDOWN_ENABLED = True in monitoring_system/Config.py (tray menu
+#                                         Also set LOCKDOWN_ON_PC / LOCKDOWN_ON_LAPTOP = True in monitoring_system/Config.py (tray menu
 #                                         gone, tampered browsers closed). See design_docs/v1.5_how_work_mode_works.md, "Turning on lockdown".
 #   .\install_startup.ps1 -Uninstall    removes the shortcuts, and the task if there is one (that part needs admin)
 #   add -DryRun to any of them to print what would happen without changing anything
@@ -174,4 +174,4 @@ if ($DryRun) {
 Register-ScheduledTask -TaskName $TaskName -Xml $taskXml -Force | Out-Null
 Write-Host "Registered scheduled task '$TaskName' (logon + every minute, runs as you, not elevated)."
 if (Test-Path $startupLnk) { Remove-Item $startupLnk; Write-Host "Removed the startup shortcut (the task replaces it): $startupLnk" }
-Write-Host "Lockdown restart task is on. Remember LOCKDOWN_ENABLED = True in monitoring_system/Config.py for the rest."
+Write-Host "Lockdown restart task is on. Remember LOCKDOWN_ON_PC / LOCKDOWN_ON_LAPTOP = True (this machine's) in monitoring_system/Config.py for the rest."

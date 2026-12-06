@@ -1,9 +1,28 @@
 import os
 
+from Device import DEVICE, DEVICE_REASON, IS_LAPTOP  # noqa: F401 (DEVICE*: re-exported for the startup log)
+
 '''
 central place for constants shared across the tracker: server port/host, poll interval,
 data directory layout, secrets file paths, and the work mode / lockdown settings.
+
+The same code runs on the desktop PC and the laptop. Device.py decides which one this is once at startup;
+the few settings that differ per machine are in "this machine" below, everything else is shared.
 '''
+
+# ── this machine: laptop or desktop PC (Device.py; see design_docs/how_laptops_work.md) ──
+# lockdown per machine (what it does: the "lockdown" section below)
+LOCKDOWN_ON_PC = True
+LOCKDOWN_ON_LAPTOP = False  # off while the laptop is new; True turns it on there too
+# kill detection counts only the time the PC was awake (Run_Guard.py): needed on a laptop, whose Modern Standby
+# freezes the tracker while Windows keeps logging events. The desktop keeps the rules it was tested with.
+SLEEP_AWARE_KILL_DETECTION = IS_LAPTOP
+# two-machine sync (Sync.py): which key of the file-locations file (in Secrets, see "sync" below) holds this
+# machine's Google Drive folder
+SYNC_LOCATION_KEY = "activity_tracker_sync_file_laptop" if IS_LAPTOP else "activity_tracker_sync_file_pc"
+# the first start with sync on copies this machine's existing local data into the sync folder. Only the PC's
+# data is real; the laptop's local files were test runs, so they're never put in the shared pool
+SYNC_MIGRATE_LOCAL_DATA = not IS_LAPTOP
 
 # ── server ──
 SERVER_HOST = "127.0.0.1"
@@ -68,6 +87,22 @@ DISCORD_INFO_PATH = os.path.join(SECRETS_DIR, "activity_tracker_discord_info_SEC
 GOALS_SECRETS_PATH = os.path.join(SECRETS_DIR, "activity_tracker_goals_SECRETS.json")
 # the Claude API key (just the key on one line), used to check library photos and subgoal proof (Claude_Vision.py)
 CLAUDE_API_KEY_PATH = os.path.join(SECRETS_DIR, "claude_api_key_SECRETS.txt")
+# where each machine's Google Drive folders are ({"<key>": "<folder>"}, more keys may be added), see Sync.py.
+# The Secrets folder isn't synced, so each machine needs its own copy
+SYNC_FILE_LOCATIONS_PATH = os.path.join(SECRETS_DIR, "file_locations.json.txt")
+
+# ── two-machine sync (Sync.py, Sync_Checks.py): the PC and the laptop act as one machine through a Google Drive
+# folder. Each machine writes only its own subfolder (pc/ or laptop/) and reads both ──
+SYNC_FOLDER_NAME = "activity_tracker_sync"  # the folder inside "My Drive" (added if the location is My Drive itself)
+SYNC_STATUS_SECONDS = 300  # how often this machine writes "still alive" to its status.json in the sync folder
+PEER_ALIVE_FRESH_SECONDS = 600  # the PC counts as running (and so sends the 9 AM report) if it wrote that this recently
+# a machine that just started or woke up waits this long before judging or sending the report, so the other
+# machine's newest files (and its "report sent" note) have arrived through Drive first
+REPORT_STARTUP_WAIT_SECONDS = 300
+SYNC_LATE_HOURS = 24  # the other machine's data for a day arriving later than this after the day ended = "synced late"
+MACHINE_SILENT_DAYS = 7  # the other machine not checking in for this long = a violation ("went silent")
+MACHINE_SILENT_WARN_DAYS_BEFORE = (2, 1)  # warnings (phone + popup, not the friend) this many days before that
+INTERNET_CHECK_HOST = "drive.google.com"  # reachable = this machine was online for the "synced late" check
 
 # ── blocked-content push notifications (Push_Notifier.py) ──
 BLOCKED_CATEGORY = "Blocked Content"  # top-level key in the blocked-content file, and its category name in the GUI
@@ -82,7 +117,8 @@ BLOCKED_MIN_GAP_SECONDS = 30  # never notify more often than this (stops tab-fli
 # windows, or Firefox & co.) is closed and you get a push. (The tray icon has no right-click menu either way.)
 # When False those tamper checks only log + beep. The 1-minute restart task is separate: it's only
 # installed by `computer_app/install_startup.ps1 -Lockdown`. See design_docs/v1.5_how_work_mode_works.md "Turning on lockdown".
-LOCKDOWN_ENABLED = True
+# Set per machine at the top of this file (LOCKDOWN_ON_PC / LOCKDOWN_ON_LAPTOP).
+LOCKDOWN_ENABLED = LOCKDOWN_ON_LAPTOP if IS_LAPTOP else LOCKDOWN_ON_PC
 EXTENSION_SILENT_SECONDS = 90  # a browser in front with no extension report for this long = tampering
 EXTENSION_GRACE_SECONDS = 20  # ...but only after it's been in front this long (browser just started)
 TAMPER_REPEAT_SECONDS = 60  # don't close the same browser more often than this
@@ -157,6 +193,13 @@ SUBGOAL_REMINDER_SECONDS = 3 * 3600  # while no subgoal is set, the tracker remi
 # ── Claude (Claude_Vision.py): checks library photos and subgoal proof images ──
 CLAUDE_MODEL = "claude-sonnet-5-5"
 VISION_RETRY_SECONDS = 1800  # a photo that couldn't be checked (API down, offline) is retried this often
+# one photo check gives up after this long in all (its retries included), then it's "pending" and retried later.
+# A minute leaves Claude time to look at the image; a dead Wi-Fi used to hold the popup for ~4.5 minutes
+CLAUDE_TIMEOUT_SECONDS = 60
+CLAUDE_CONNECT_TIMEOUT_SECONDS = 15  # per try: no connection by then = the network is dead, try again / give up
+
+# ── network waits for the phone and the friend (Push_Notifier.py, Discord_Notifier.py) ──
+NETWORK_TIMEOUT_SECONDS = 20  # a Pushover / Discord request gives up after this long (offline, dead Wi-Fi)
 
 # ── friend reports (Violations.py, Discord_Notifier.py) ──
 # Every violation is pushed to your phone when it happens. Your friend gets one Discord message a day, at
