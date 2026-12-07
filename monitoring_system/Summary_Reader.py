@@ -4,7 +4,7 @@ import os
 from datetime import date, timedelta
 
 from Blocked_Content import load_blocked_items
-from Config import CATEGORIZING_ITEMS_PATH, BLOCKED_CATEGORY
+from Config import CATEGORIZING_ITEMS_PATH, BLOCKED_CATEGORY, WEEK_FIRST_WEEKDAY
 from Storage import get_summary_csv_path
 
 '''
@@ -33,12 +33,12 @@ def format_day_label(d):
 
 def get_range_options(today=None):
     """Return [(label, start_date, end_date), ...] for the monitoring dropdown, both ends inclusive.
-    'This week' is Monday..today, 'This month' is the 1st..today, then yesterday back through
-    RECENT_DAYS days ago (today is skipped since it has no summary yet)."""
+    'This week' is Sunday..today (the weeks the accountability rules use), 'This month' is the 1st..today,
+    then yesterday back through RECENT_DAYS days ago (today is skipped since it has no summary yet)."""
     if today is None:
         today = date.today()
     options = [
-        ("This week", today - timedelta(days=today.weekday()), today),
+        ("This week", today - timedelta(days=(today.weekday() - WEEK_FIRST_WEEKDAY) % 7), today),
         ("This month", today.replace(day=1), today),
     ]
     for offset in range(1, RECENT_DAYS + 1):

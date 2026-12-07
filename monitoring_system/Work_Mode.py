@@ -5,6 +5,7 @@ import tempfile
 import threading
 import traceback
 from datetime import date, datetime, time as dtime, timedelta
+from urllib.parse import urlparse
 
 import Camera
 import Sync
@@ -82,6 +83,8 @@ END_CRASH_LOOP = "tracker kept crashing"
 BROWSER_INTERNAL_PREFIXES = ("chrome://", "edge://", "brave://", "about:", "chrome-extension://",
                              "extension://", "devtools://", "chrome-search://", "chrome-untrusted://")
 
+LOOPBACK_HOSTS = ("localhost", "::1")
+
 GUI_PID_TTL_SECONDS = 60  # the GUI re-registers its process id with every status poll
 
 
@@ -98,6 +101,16 @@ def _parse(text):
 
 def is_browser_internal(url):
     return bool(url) and url.lower().startswith(BROWSER_INTERNAL_PREFIXES)
+
+
+def is_loopback(url):
+    """A page served by a program on this computer (http://127.0.0.1:<port>/..., localhost): e.g. Google Drive's
+    sign-in confirmation. Always allowed in work mode, never learned (v1.7)."""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in LOOPBACK_HOSTS or host.startswith("127.")
 
 
 def _write_json_atomic(path, data):
@@ -144,7 +157,7 @@ def split_at_midnight(start, end):
 
 
 _time_cache = {"key": None, "rows": {}, "totals": {}}
-_time_cache_lock = threading.Lock()
+_time_cache_lock = threading.Lock()  # guards every cache passed to logged_seconds_by_day (work and game time)
 
 
 def _read_time_log(path, peer):
@@ -201,7 +214,14 @@ def worked_seconds_by_day(live=None):
     """{date: seconds} of counted work mode time from every machine's time log (finished stretches only). `live`
     = (start, now) adds this machine's stretch that's still running (WorkMode does). Cached until a file
     changes, so it's cheap to call often."""
-    paths = Sync.all_paths(Sync.TIME_LOG, LOCAL_TIME_LOG_PATH)
+    return logged_seconds_by_day(Sync.TIME_LOG, LOCAL_TIME_LOG_PATH, _time_cache, live)
+
+
+def logged_seconds_by_day(sync_name, local_path, cache, live=None):
+    """{date: seconds} from every machine's copy of a time log in TIME_COLUMNS format (work mode time, and game
+    time in Games.py): time both machines logged at once counts once. `cache` = {"key", "rows", "totals"}, one
+    per log."""
+    paths = Sync.all_paths(sync_name, local_path)
     stats = []
     for device, path in paths:
         try:
@@ -211,16 +231,16 @@ def worked_seconds_by_day(live=None):
         stats.append((device, path, stat.st_mtime_ns, stat.st_size))
     key = tuple(stats)
     with _time_cache_lock:
-        if _time_cache["key"] != key:
+        if cache.get("key") != key:
             by_day = {}
             for device, path, _, _ in stats:
                 for day, rows in _read_time_log(path, peer=device != Sync.DEVICE).items():
                     by_day.setdefault(day, {})[device] = rows
-            _time_cache.update(key=key, rows=by_day, totals={day: _day_total(m) for day, m in by_day.items()})
-        totals = dict(_time_cache["totals"])
+            cache.update(key=key, rows=by_day, totals={day: _day_total(m) for day, m in by_day.items()})
+        totals = dict(cache["totals"])
         if live is not None and live[0] < live[1]:
             for day, start, end in split_at_midnight(*live):
-                machines = {m: list(rows) for m, rows in _time_cache["rows"].get(day, {}).items()}
+                machines = {m: list(rows) for m, rows in cache["rows"].get(day, {}).items()}
                 machines.setdefault(Sync.DEVICE, []).append((start, end, (end - start).total_seconds()))
                 totals[day] = _day_total(machines)
         return totals
@@ -252,8 +272,22 @@ class WorkMode:
         self._check_running = False   # presence check (inactivity step 3) is running
         self._camera_problem = None   # dict while the "fix the camera" countdown is up
         self._gui_pids = {}           # GUI process id -> last time it checked in
+        self._listener = None         # fn(event, now, idle_since) for "paused" / "resumed" / "ended" (Pomodoro.py)
         self._reset_activity(datetime.now())
         self._last_state_save = datetime.now()
+
+    def set_listener(self, fn):
+        """fn(event, now, idle_since=None) is told when work mode pauses (nobody at the desk since idle_since),
+        is resumed from that, or ends (idle_since: where the uncounted time began, if any). Used by Pomodoro.py."""
+        self._listener = fn
+
+    def _tell(self, event, now, idle_since=None):
+        if self._listener is None:
+            return
+        try:
+            self._listener(event, now, idle_since)
+        except Exception:  # the timer must never break work mode
+            log(f"WARNING: work mode listener failed:\n{traceback.format_exc()}")
 
     # ── persistence ──
 
@@ -287,10 +321,12 @@ class WorkMode:
     def _end_session(self, now, reason, close_at=None):
         state = self._state
         segment_start = _parse(state.get("segment_start"))
+        uncounted_from = None
         if segment_start:
             end = min(max(close_at or now, segment_start), now)
             self._close_segment(end)
             state["idle_seconds"] = state.get("idle_seconds", 0.0) + (now - end).total_seconds()
+            uncounted_from = end if end < now else None
         worked = state.get("worked_seconds", 0.0)
         _append_csv(SESSIONS_PATH, SESSION_COLUMNS, [[
             state.get("session", ""), state.get("session_start", ""), _iso(now),
@@ -303,6 +339,7 @@ class WorkMode:
         self.ui.call(self.ui.close_work_mode_windows)
         self.ui.call(self.ui.hide_block_overlay)
         log(f"work mode ended ({reason}); {worked / 60:.0f} min counted this session")
+        self._tell("ended", now, uncounted_from)
 
     # ── startup / clock events from the tracker loop ──
 
@@ -440,6 +477,7 @@ class WorkMode:
             self._reset_activity(now)
             self._save(now)
             log("work mode resumed")
+            self._tell("resumed", now)
         self.ui.call(self.ui.close_paused)
 
     # ── every poll ──
@@ -515,6 +553,7 @@ class WorkMode:
         state["last_idle_not_counted"] = not_counted
         self._save(now)
         log(f"work mode paused: nobody at the computer ({not_counted / 60:.1f} idle min not counted)")
+        self._tell("paused", now, now - timedelta(seconds=not_counted))
         self.ui.call(self.ui.show_paused, not_counted, self.resume, self.request_stop)
 
     # ── camera problem during work mode ──
@@ -619,7 +658,7 @@ class WorkMode:
             if not self._state.get("active"):
                 return None
             allow = self._allow
-        if is_browser_internal(url):
+        if is_browser_internal(url) or is_loopback(url):
             return None
         if not WORK_MODE_ENFORCE:
             if kind == "nav":

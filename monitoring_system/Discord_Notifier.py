@@ -16,6 +16,8 @@ Everything about it is read from Config.DISCORD_INFO_PATH (outside the repo, nev
 logged), one "key=value" per line:
     bot_token=...               the bot's token (Discord developer portal -> the application -> Bot)
     friend_snowflake_id=...     the friend's user id (Discord Developer Mode -> right-click them -> Copy User ID)
+    user_snowflake_id=...       your own user id: the bot DMs you to approve Claude's addition to the report
+                                (AI_Addition.py, v1.7) and reads your yes/no reply. Nothing else ever goes to you.
   your own words, put above each kind of violation in the report (all optional; write \\n for a line break):
     failed_workgoal_message=...   missed / unset work goals, no 5-hour day in a week
     app_exited_out_message=...    the tracker was shut off (killed) outside an update window
@@ -42,6 +44,7 @@ API_BASE = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (https://localhost, 1.0)"
 TOKEN_KEY = "bot_token"
 FRIEND_KEY = "friend_snowflake_id"
+USER_KEY = "user_snowflake_id"
 LEGACY_MESSAGE_KEY = "message"
 MAX_MESSAGE_LENGTH = 2000  # Discord's limit per message; longer text goes out as several messages
 TEST_MESSAGE = "this is a test message sent during bug fixes"
@@ -96,14 +99,88 @@ def is_configured():
 
 def _post(token, path, payload):
     """POST JSON to the Discord API; returns the decoded reply. Raises urllib errors."""
-    request = urllib.request.Request(
-        API_BASE + path,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={"Authorization": f"Bot {token}", "Content-Type": "application/json", "User-Agent": USER_AGENT},
-    )
+    return _request(token, "POST", path, payload)
+
+
+def _request(token, method, path, payload=None):
+    """One Discord API request; returns the decoded reply. Raises urllib errors."""
+    headers = {"Authorization": f"Bot {token}", "User-Agent": USER_AGENT}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(API_BASE + path, data=data, method=method, headers=headers)
     with urllib.request.urlopen(request, timeout=NETWORK_TIMEOUT_SECONDS) as response:
         return json.loads(response.read().decode("utf-8") or "{}")
+
+
+def _token():
+    config = load_discord_config()
+    return config[TOKEN_KEY] if config else None
+
+
+def load_user_id():
+    """Your own Discord user id (user_snowflake_id), or None."""
+    value = (_read_info_file() or {}).get(USER_KEY, "")
+    return value if value.isdigit() else None
+
+
+def send_to_user(text):
+    """DM YOU (user_snowflake_id, never the friend). Returns (ok, why, channel id, id of the last message sent).
+    Never raises."""
+    token, user = _token(), load_user_id()
+    if not token or not user:
+        return False, "the Discord info file has no bot_token or user_snowflake_id", None, None
+    try:
+        channel_id = _post(token, "/users/@me/channels", {"recipient_id": user}).get("id")
+        if not channel_id:
+            return False, "Discord didn't open a DM channel", None, None
+        message_id = None
+        for piece in split_text(text, MAX_MESSAGE_LENGTH):
+            message_id = _post(token, f"/channels/{channel_id}/messages", {"content": piece}).get("id")
+    except urllib.error.HTTPError as e:
+        why = _describe_http_error(e)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        why = f"{type(e).__name__} (offline?)"
+    else:
+        log("Discord message to you sent")
+        return True, "", channel_id, message_id
+    log(f"Discord message to you not sent: {why}")
+    return False, why, None, None
+
+
+def reply_in_channel(channel_id, text):
+    """Post in a DM channel the bot already has with you (an answer to your reply). Returns ok."""
+    token = _token()
+    if not token:
+        return False
+    try:
+        _post(token, f"/channels/{channel_id}/messages", {"content": text})
+        return True
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        log(f"Discord reply to you not sent: {type(e).__name__}")
+        return False
+
+
+def user_replies(channel_id, after_id):
+    """Your messages in the DM channel after message after_id, oldest first: [(id, text)]. None if Discord
+    couldn't be asked. Only your own messages count (the bot's are skipped)."""
+    token, user = _token(), load_user_id()
+    if not token or not user:
+        return None
+    try:
+        messages = _request(token, "GET", f"/channels/{channel_id}/messages?after={after_id}&limit=50")
+    except urllib.error.HTTPError as e:
+        log(f"Discord: couldn't read your replies: {_describe_http_error(e)}")
+        return None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        log(f"Discord: couldn't read your replies: {type(e).__name__}")
+        return None
+    if not isinstance(messages, list):
+        return None
+    mine = [(m.get("id"), m.get("content") or "") for m in messages
+            if isinstance(m, dict) and (m.get("author") or {}).get("id") == user]
+    return sorted(mine, key=lambda m: int(m[0] or 0))
 
 
 def _describe_http_error(e):
@@ -147,8 +224,13 @@ def send_message(text):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--test-me"]:
+        ok, why, _, _ = send_to_user(TEST_MESSAGE)
+        print("sent to you" if ok else f"failed: {why}")
+        sys.exit(0 if ok else 1)
     if sys.argv[1:2] != ["--test"]:
-        print("usage: python Discord_Notifier.py --test    (DMs the friend a test message)")
+        print("usage: python Discord_Notifier.py --test       (DMs the FRIEND a test message)\n"
+              "       python Discord_Notifier.py --test-me    (DMs you, user_snowflake_id)")
         sys.exit(2)
     if not is_configured():
         print(f"not configured: {DISCORD_INFO_PATH} is missing, or bot_token / friend_snowflake_id is empty")

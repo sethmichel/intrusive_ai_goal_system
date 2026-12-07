@@ -10,6 +10,8 @@ from Config import CLAUDE_API_KEY_PATH, CLAUDE_CONNECT_TIMEOUT_SECONDS, CLAUDE_M
 '''
 asks Claude (Config.CLAUDE_MODEL, Sonnet 5.5) to check an image, through the official Anthropic SDK:
   - check_library_photo(path): is this a photo taken at a library? (Library.py; prompt LIBRARY_PROMPT below)
+  - read_treadmill_minutes(path, min_minutes): the TIME reading on the treadmill's display (Treadmill.py, v1.7;
+    prompt TREADMILL_PROMPT below, written from the example photo in example_images/)
   - check_subgoal_proof(path, prompt, name, ...): does this image prove the subgoal is done? (Long_Term_Goals.py)
     Its prompt is secret: it lives in the goals secrets file ("ai_prompt_goal_proof") and the caller passes
     it in, because no generic wording of it avoids saying what the goal is about.
@@ -69,6 +71,36 @@ LIBRARY_SCHEMA = {
         "reason": {"type": "string"},
     },
     "required": ["is_library", "confidence", "reason"],
+    "additionalProperties": False,
+}
+
+TREADMILL_PROMPT = """You read one number off a photo of a walking treadmill's display, for a personal app that checks \
+the user walked on their desk treadmill. The only number that matters is the TIME reading, in minutes.
+
+The display is a dark panel with glowing blue seven-segment digits. Green labels above the digits read, from left \
+to right: SPEED (mph), CALORIES (kcal), TIME (min), DISTANCE (mi). There is a wide empty black gap between \
+CALORIES and TIME.
+
+The trap: the TIME reading is always exactly 2 digits, and it sits so close to the DISTANCE digits that the two look \
+like one long number. TIME is only the first 2 digits after the gap, under the TIME label; everything after those 2 \
+digits is DISTANCE. For example, if the digits after the gap read "0100.02", TIME is 01 (1 minute) and DISTANCE is \
+00.02 miles. If they read "2301.15", TIME is 23 minutes.
+
+Set minutes to the TIME reading as a whole number (01 -> 1, 23 -> 23). Ignore speed, calories and distance \
+completely. Set minutes to -1 when you can't read the TIME digits with certainty: no treadmill display in the \
+photo, the TIME digits cut off, blurred, covered or washed out by glare, or a photo of a screen or of a printed \
+picture. Don't guess a digit you can't see clearly.
+
+reason is one short sentence the user will see, e.g. "The TIME reading shows 23 minutes." or why it couldn't be \
+read."""
+
+TREADMILL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "minutes": {"type": "integer"},  # -1 = couldn't read it
+        "reason": {"type": "string"},
+    },
+    "required": ["minutes", "reason"],
     "additionalProperties": False,
 }
 
@@ -184,6 +216,21 @@ def check_library_photo(path):
     if fields["is_library"] is True and not approved:
         reason = f"Claude wasn't sure: {reason} Try a clearer photo (the library's sign outside, or the shelves inside)."
     return Verdict(approved, reason, fields)
+
+
+def read_treadmill_minutes(path, min_minutes):
+    """Verdict(approved, reason, fields): approved when Claude reads at least `min_minutes` on the treadmill
+    display's TIME reading. fields["minutes"] is the reading (-1 = unreadable)."""
+    fields = _ask(TREADMILL_PROMPT, path, "What does the TIME reading show, in minutes?", TREADMILL_SCHEMA)
+    minutes = fields["minutes"] if isinstance(fields["minutes"], int) else -1
+    reason = fields["reason"].strip()
+    if minutes < 0:
+        return Verdict(False, f"Claude couldn't read the treadmill's time: {reason} Try a clearer photo of the "
+                              f"display, straight on, without glare.", fields)
+    if minutes < min_minutes:
+        return Verdict(False, f"The treadmill shows {minutes} minute{'s' if minutes != 1 else ''}; at least "
+                              f"{min_minutes} are needed.", fields)
+    return Verdict(True, f"The treadmill shows {minutes} minutes.", fields)
 
 
 def check_subgoal_proof(path, prompt, subgoal_name, start_date, today):

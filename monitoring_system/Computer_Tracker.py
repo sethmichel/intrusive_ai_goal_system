@@ -11,7 +11,7 @@ from Tracker import (
     NEW_TAB_LABEL,
     acquire_single_instance_lock,
 )
-from Server import start_server, get_latest_url, pop_blocked_hit, set_control, set_url_policy
+from Server import start_server, get_latest_url, pop_blocked_hit, set_control, set_pomodoro, set_url_policy
 from Storage import (
     ensure_summary_dir,
     ensure_daily_csv,
@@ -35,6 +35,8 @@ from Accountability import Accountability
 from Api_Sync import ApiSync
 from App_Log import log
 from Browser_Guard import BrowserGuard
+from Games import GameGuard
+from Pomodoro import Pomodoro
 from Push_Notifier import BlockedContentNotifier
 from Tracker_UI import TrackerUI
 from Work_Mode import WorkMode
@@ -66,6 +68,7 @@ WORK_MODE_BLOCK_DETAIL = ("Work mode only allows apps on your allow list. If you
                           "the allow list while work mode is off.")
 
 _work_mode = None  # the running WorkMode, for save_before_exit()
+_games = None  # the running GameGuard, for save_before_exit()
 
 
 def save_before_exit():
@@ -74,6 +77,8 @@ def save_before_exit():
     outside an update window ending it is a violation -- see Run_Guard.py.)"""
     if _work_mode is not None:
         _work_mode.checkpoint(datetime.now())
+    if _games is not None:
+        _games.flush()
 
 
 def _end_session(daily_csv, now, app_label=""):
@@ -82,7 +87,7 @@ def _end_session(daily_csv, now, app_label=""):
 
 
 def main():
-    global _work_mode
+    global _work_mode, _games
     lock = acquire_single_instance_lock()
     if lock is None:
         print("Another tracker instance is already running; exiting.")
@@ -108,11 +113,15 @@ def main():
     work = _work_mode = WorkMode(ui)
     set_url_policy(work.url_block_reason)
     set_control(work)
+    pomodoro = Pomodoro(ui)  # v1.7: the GUI's timer runs here, so it rings with the GUI closed (Pomodoro.py)
+    work.set_listener(pomodoro.on_work_mode)
+    set_pomodoro(pomodoro)
 
     server, port = start_server()
     print(f"Tracking started. Extension server on {SERVER_HOST}:{port}")
 
     work.startup(datetime.now())  # resumes a work mode session the last run left on
+    games = _games = GameGuard(ui)  # v1.7: game time limits + games blocked until 2 PM (Games.py)
     accountability = Accountability(ui, work)
     Run_Guard.start()  # how did the last run end? (may record a violation) + this run's heartbeat
     accountability.flush_popups()
@@ -135,10 +144,16 @@ def main():
         if info is not None and not own:
             if not is_browser(info.process_name) and blocked.is_blocked_app(info.process_name):
                 text = BLOCKED_APP_TEXT
+                games.police(None, now)  # not counted as game time
             elif work.app_block_reason(info):
                 text = (f"Not allowed in work mode: {info.process_name}", WORK_MODE_BLOCK_DETAIL)
+                games.police(None, now)
+            elif (game_text := games.police(info, now)) is not None:
+                text = game_text  # a game, blocked (before 2 PM, or a limit reached)
             else:
                 work.observe_app(info)
+        else:
+            games.police(None, now)  # nothing / the tracker's own window in front: no game time
         if text:
             ui.call(ui.show_block_overlay, *text)
         elif info is not None and not own:
@@ -146,6 +161,7 @@ def main():
         guard.check(info)
         url = get_latest_url(info.process_name) if info is not None and is_browser(info.process_name) else None
         work.tick(now, (info.hwnd if info else None, url))
+        pomodoro.tick(now)
 
     def sync_session_end(end_time):
         """Push the just-finished session's duration to the Pi API. Mirrors the
@@ -187,6 +203,7 @@ def main():
                     current_url = ""
                     session_start = None
                 work.on_suspend_gap(end_time, now)
+                games.on_suspend_gap(end_time, now)
                 guard.on_resume()
                 Sync.mark_started(now)  # Drive needs a moment to catch up after sleep, like after a start
             last_poll_time = now

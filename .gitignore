@@ -34,6 +34,7 @@ deprecated/goal_system/data
 
 # misc
 design_docs/
+example_images/
 # CLAUDE.md files (any folder) stay local: they describe too much
 CLAUDE.md
 # design notes (public repo: keep design docs local)

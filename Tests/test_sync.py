@@ -117,7 +117,7 @@ def test_locations_file():
     w = World("locations", sync=False)
     my_drive = os.path.join(w.base, "My Drive")
     os.makedirs(os.path.join(my_drive, "activity_tracker_sync"))
-    path = os.path.join(w.secrets("laptop"), "file_locations.json.txt")
+    path = os.path.join(w.secrets("laptop"), "file_locations.json")
     code = "import Sync\nout(root=Sync.ROOT, enabled=Sync.enabled())"
     no_data_dir = {"ACTIVITY_TRACKER_DATA_DIR": ""}  # import only: nothing is written
 

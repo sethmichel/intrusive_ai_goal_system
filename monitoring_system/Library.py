@@ -9,18 +9,17 @@ import Sync
 import Violations
 from App_Log import log
 from Config import (
-    DAY_JUDGE_DELAY_SECONDS,
     LIBRARY_DIR,
     LIBRARY_REMINDER_MINUTES,
     LIBRARY_REQUEST_HOUR,
     LIBRARY_REQUEST_MINUTE,
     LIBRARY_SUBMIT_HOURS,
     LIBRARY_VISITS_PER_WEEK,
-    LIBRARY_WINDOW_DAYS,
     VISION_RETRY_SECONDS,
 )
 from Json_Files import locked, read_json, write_json
-from Work_Goals import day_label, free_pass_days, hour_label, library_days
+from Work_Goals import (day_label, finished_weeks, free_pass_days, hour_label, library_days, week_is_judged,
+                        week_label, week_start)
 
 '''
 library visits, proven with a photo taken at the library that Claude approves (Claude_Vision.py).
@@ -30,9 +29,10 @@ library visits, proven with a photo taken at the library that Claude approves (C
     later, and it's due LIBRARY_SUBMIT_HOURS (4h) after that. The tracker pops up the request (with a
     "Choose photo" button) and a reminder LIBRARY_REMINDER_MINUTES before it's due. No approved photo by then
     is a violation (excused by that day's free pass).
-  - Every rolling LIBRARY_WINDOW_DAYS (7) days need LIBRARY_VISITS_PER_WEEK approved photos, on any days
-    (library day or not; one counts per day). Judged for every finished day once 7 days have been tracked,
-    so while it's broken it's a violation every day.
+  - Every week (Sunday through Saturday, Work_Goals.week_start) needs LIBRARY_VISITS_PER_WEEK approved photos,
+    on any days (library day or not; one counts per day). Judged once the week's Saturday is over: one
+    violation per week (key library-visits-week-<Sunday>), only for weeks starting on or after tracking_start.
+    (v1.6 used rolling 7-day windows, keys library-week-<day>; that rule is gone.)
   - A photo only counts for the day it's sent, and has to have been taken that day: its EXIF date is checked
     before Claude sees it (only the date, not the time).
   - Every photo sent is copied to data/library/photos/ first, as proof in case it's ever needed. If Claude
@@ -54,7 +54,8 @@ LOG_PATH = Sync.own_path(Sync.LIBRARY_LOG, os.path.join(LIBRARY_DIR, "library_lo
 PHOTOS_DIR = Sync.own_path(Sync.LIBRARY_PHOTOS, os.path.join(LIBRARY_DIR, "photos"))
 LOCAL_LOG_PATH = os.path.join(LIBRARY_DIR, "library_log.json")
 DAY_KEY_PREFIX = "library-day-"
-WEEK_KEY_PREFIX = "library-week-"
+WEEK_KEY_PREFIX = "library-visits-week-"  # + the week's Sunday
+LEGACY_WEEK_KEY_PREFIX = "library-week-"  # v1.6's rolling-window rule: never recorded anymore
 
 APPROVED = "approved"
 REJECTED = "rejected"
@@ -238,8 +239,8 @@ def retry_pending(now=None, check=None):
 
 
 def judge(now=None):
-    """Record library violations: library days with no approved photo by the deadline, and rolling 7-day
-    windows with too few approved visits. Repeats are no-ops. Called by the tracker."""
+    """Record library violations: library days with no approved photo by the deadline, and finished weeks
+    (Sun-Sat) with too few approved visits. Repeats are no-ops. Called by the tracker."""
     now = now or datetime.now()
     start = Violations.tracking_start(now, create=True)
     subs = submissions()
@@ -258,14 +259,12 @@ def judge(now=None):
                               excusable_by_pass=True, now=now)
 
     approved = approved_days()
-    last_finished = (now - timedelta(seconds=DAY_JUDGE_DELAY_SECONDS)).date() - timedelta(days=1)
-    day = oldest
-    while day <= last_finished:
-        text = _week_violation(day, start, subs, approved)
+    for first in finished_weeks(now, start, JUDGE_LOOKBACK_DAYS):
+        text = _week_violation(first, start, subs, approved)
         if text:
-            Violations.record(Violations.LIBRARY, f"{WEEK_KEY_PREFIX}{day.isoformat()}", text,
-                              datetime.combine(day + timedelta(days=1), dtime.min), day=day, now=now)
-        day += timedelta(days=1)
+            saturday = first + timedelta(days=6)
+            Violations.record(Violations.LIBRARY, f"{WEEK_KEY_PREFIX}{first.isoformat()}", text,
+                              datetime.combine(saturday + timedelta(days=1), dtime.min), day=saturday, now=now)
 
 
 def _day_violation(day, set_at, subs):
@@ -278,28 +277,26 @@ def _day_violation(day, set_at, subs):
     return f"{day_label(day)} was a library day, but no library photo was approved by {clock(deadline)}"
 
 
-def _week_violation(day, start, subs, approved):
-    """The violation text if the LIBRARY_WINDOW_DAYS days ending on `day` had too few approved visits, else None
-    (also None while a photo in that window is waiting for Claude)."""
-    window_start = day - timedelta(days=LIBRARY_WINDOW_DAYS - 1)
-    if start is None or window_start < start:
+def _week_violation(first, start, subs, approved):
+    """The violation text if the week starting on Sunday `first` had too few approved visits, else None (also
+    None while a photo that week is waiting for Claude)."""
+    if not week_is_judged(first, start):
         return None
-    window = [window_start + timedelta(days=i) for i in range(LIBRARY_WINDOW_DAYS)]
+    week = [first + timedelta(days=i) for i in range(7)]
     pending_days = {s.get("day") for s in subs if s.get("status") == PENDING}
-    if any(d.isoformat() in pending_days for d in window):
+    if any(d.isoformat() in pending_days for d in week):
         return None
-    visits = sum(1 for d in window if d in approved)
+    visits = sum(1 for d in week if d in approved)
     if visits >= LIBRARY_VISITS_PER_WEEK:
         return None
-    return (f"{day_label(day)}: {visits} approved library visit{'s' if visits != 1 else ''} in the "
-            f"{LIBRARY_WINDOW_DAYS} days {day_label(window_start)} to {day_label(day)} "
+    return (f"Week of {week_label(first)}: {visits} approved library visit{'s' if visits != 1 else ''} "
             f"({LIBRARY_VISITS_PER_WEEK} needed)")
 
 
 def recheck(violation, now):
     """The last check before the friend's report (Violations.py): does a library violation still hold with the
     newest data from both machines? Returns its (possibly updated) text, None if it doesn't hold anymore, or the
-    old text for anything this module didn't record."""
+    old text for anything this module didn't record (or v1.6's rolling-window violations, sent as they were)."""
     key = violation.get("key", "")
     prefix = next((p for p in (DAY_KEY_PREFIX, WEEK_KEY_PREFIX) if key.startswith(p)), None)
     try:
@@ -315,11 +312,11 @@ def recheck(violation, now):
     return _week_violation(day, Violations.tracking_start(now), subs, approved_days())
 
 
-def visits_in_window(today):
-    """(approved visits in the last LIBRARY_WINDOW_DAYS days including today, the first day of that window)."""
-    first = today - timedelta(days=LIBRARY_WINDOW_DAYS - 1)
+def visits_this_week(today):
+    """(approved visits this week so far, the week's Sunday, its Saturday)."""
+    first = week_start(today)
     approved = approved_days()
-    return sum(1 for i in range(LIBRARY_WINDOW_DAYS) if first + timedelta(days=i) in approved), first
+    return sum(1 for i in range(7) if first + timedelta(days=i) in approved), first, first + timedelta(days=6)
 
 
 def reminder_due(now, plan, reminder_minutes=LIBRARY_REMINDER_MINUTES):

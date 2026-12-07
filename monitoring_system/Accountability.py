@@ -3,16 +3,19 @@ import time
 import traceback
 from datetime import datetime
 
+import AI_Addition
 import Library
 import Long_Term_Goals
 import Sync
 import Sync_Checks
+import Treadmill
 import Update_Window
 import Violations
 import Work_Goals
 from App_Log import log
-from Config import SUBGOAL_REMINDER_SECONDS, SYNC_STATUS_SECONDS, VISION_RETRY_SECONDS
+from Config import DRIVE_WARNING_REPEAT_SECONDS, SUBGOAL_REMINDER_SECONDS, SYNC_STATUS_SECONDS, VISION_RETRY_SECONDS
 from Gui_Launcher import open_gui
+from Push_Notifier import notify
 from Work_Goals import day_label, hour_label
 
 '''
@@ -54,6 +57,7 @@ class Accountability:
         self._last_retry = 0.0
         self._last_sync_check = None
         self._judging = None  # whether this machine judged last time (logged when it changes)
+        self._last_drive_warning = None
         Violations.set_listener(self._on_violation)
 
     # ── popups ──
@@ -109,8 +113,18 @@ class Accountability:
                 self._last_retry = time.monotonic()
                 for status, message in Library.retry_pending(now):
                     self.ui.call(self.ui.show_message, "Library photo", message)
+                try:
+                    for status, message in Treadmill.retry_pending(now):
+                        self.ui.call(self.ui.show_message, "Treadmill photo", message)
+                except Exception:
+                    log(f"WARNING: treadmill photo retry failed:\n{traceback.format_exc()}")
             self._sync_checks(now)
+            self._drive_check(now)
             if judging:
+                try:  # Claude's addition: ask you on Discord before 9 AM, read your yes/no (AI_Addition.py)
+                    AI_Addition.tick(now, lambda: Violations.preview_report(now), Violations.report_sent)
+                except Exception:
+                    log(f"WARNING: Claude's addition check failed:\n{traceback.format_exc()}")
                 Violations.send_due_report(now)
         except Exception:
             log(f"WARNING: accountability check failed:\n{traceback.format_exc()}")
@@ -130,6 +144,24 @@ class Accountability:
             log("sync: waiting for the other machine's newest files before judging (startup wait)")
         else:
             log("sync: the PC is running, so it judges the rules and sends the friend's report")
+
+    def _drive_check(self, now):
+        """Sync on but Google Drive for desktop not running: nothing syncs (work time is still saved here and goes
+        up once Drive is back). A popup + phone push, at most every DRIVE_WARNING_REPEAT_SECONDS. Never the friend.
+        (Drive *paused* can't be seen from outside; that gap stays.)"""
+        if not Sync.enabled() or not Sync.settled(now) or Sync.drive_running():
+            self._last_drive_warning = None
+            return
+        if (self._last_drive_warning is not None
+                and time.monotonic() - self._last_drive_warning < DRIVE_WARNING_REPEAT_SECONDS):
+            return
+        self._last_drive_warning = time.monotonic()
+        text = ("Google Drive for desktop isn't running on this computer, so its activity tracker data (work time, "
+                "goals, library photos, violations) isn't syncing with your other computer. Start Google Drive. "
+                "Nothing is lost: it syncs once Drive is back.")
+        log("sync: Google Drive for desktop isn't running; warned")
+        notify(text)
+        self.ui.call(self.ui.show_message, "Google Drive isn't running", text)
 
     def _sync_checks(self, now):
         """Every SYNC_STATUS_SECONDS: is the other machine syncing / checking in?"""

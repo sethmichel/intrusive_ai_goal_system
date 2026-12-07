@@ -4,6 +4,7 @@ import os
 import shutil
 import socket
 import threading
+import time
 from ctypes import wintypes
 from datetime import datetime, timedelta
 
@@ -14,6 +15,7 @@ from Config import (
     LIBRARY_DIR,
     PEER_ALIVE_FRESH_SECONDS,
     REPORT_STARTUP_WAIT_SECONDS,
+    SYNC_FILE_LOCATIONS_OLD_PATH,
     SYNC_FILE_LOCATIONS_PATH,
     SYNC_FOLDER_NAME,
     SYNC_LOCATION_KEY,
@@ -51,6 +53,8 @@ laptop/) and reads both, so Drive never sees two machines editing one file (no c
     violations.json         violations + sent reports (Violations.py)
     goals_SECRETS.json      long-term goal 1's subgoals (Long_Term_Goals.py) ...
     goal_proofs_SECRETS/    ... and copies of the proof images
+    game_time.csv           time a game was in front (Games.py, v1.7)
+    games_list.json         apps known to be games (Games.py, v1.7)
     migration.json          when this machine's old local data was copied in (migrate())
 Everything else stays local (data/ and the Secrets folder): live work mode state, run records, update windows,
 activity CSVs and summaries, and every file in Secrets.
@@ -83,6 +87,11 @@ GOALS = "goals_SECRETS.json"
 GOAL_PROOFS = "goal_proofs_SECRETS"
 STATUS = "status.json"
 MIGRATION = "migration.json"
+GAME_TIME = "game_time.csv"  # v1.7: time a game was in front (Games.py)
+GAMES_LIST = "games_list.json"  # v1.7: every app known to be a game, merged as a union (Games.py)
+TREADMILL_LOG = "treadmill_log.json"  # v1.7: treadmill photos and Claude's minutes reading (Treadmill.py)
+TREADMILL_PHOTOS = "treadmill_photos"
+SETTINGS = "settings.json"  # v1.7: toggles both machines share, latest change wins (Settings.py)
 STATUS_DAYS_KEPT = 120
 
 
@@ -95,9 +104,23 @@ def _resolve():
         return None, f"the {OVERRIDE_ENV} folder doesn't exist"
     if os.environ.get("ACTIVITY_TRACKER_DATA_DIR"):
         return None, f"a test data folder is in use (set {OVERRIDE_ENV} to sync in a test)"
-    if not os.path.exists(SYNC_FILE_LOCATIONS_PATH):
+    path = next((p for p in (SYNC_FILE_LOCATIONS_PATH, SYNC_FILE_LOCATIONS_OLD_PATH) if os.path.exists(p)), None)
+    if path is None:
         return None, "no file-locations file in the Secrets folder"
-    locations = read_json(SYNC_FILE_LOCATIONS_PATH, {})
+    locations = None
+    for attempt in range(5):  # a read that fails now and then (file briefly locked) must not turn sync off
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                locations = json.load(f)
+            break
+        except (OSError, ValueError) as e:
+            error = e
+            time.sleep(0.5)
+    if not isinstance(locations, dict):
+        if locations is None:
+            log(f"WARNING: {os.path.basename(path)} couldn't be read 5 times "
+                f"({type(error).__name__}); sync is off this run")
+        return None, "the file-locations file couldn't be read"
     folder = locations.get(SYNC_LOCATION_KEY)
     if not isinstance(folder, str) or not folder.strip():
         return None, f"the file-locations file has no {SYNC_LOCATION_KEY}"

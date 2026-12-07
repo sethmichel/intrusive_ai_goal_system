@@ -271,6 +271,23 @@ def build_report(violations, now):
     return "\n".join(lines)
 
 
+def preview_report(now):
+    """The report as it would go out at the next DIGEST_HOUR:00 (every waiting violation due by then, minus free-pass
+    days; no rechecks), or None if there's nothing in it. For Claude's addition (AI_Addition.py)."""
+    from Work_Goals import free_pass_days  # here: Work_Goals imports this module
+    report_at = report_time_after(now)
+    passes = {d.isoformat() for d in free_pass_days()}
+    due = [v for v in merged_state().get("violations", [])
+           if v.get("status") == WAITING and (_parse(v.get("due_at")) or now) <= report_at
+           and not (v.get("excusable_by_pass") and v.get("day") in passes)]
+    return build_report(due, report_at) if due else None
+
+
+def report_sent(slot):
+    """Whether the report for `slot` (a date string) went out, on any machine."""
+    return bool((merged_state().get("reports", {}).get(slot) or {}).get("sent_at"))
+
+
 def send_due_report(now=None, send=None, push=None):
     """Send the friend's report if one is due (see the top of this file). Safe to call any time; the tracker
     calls it every ACCOUNTABILITY_CHECK_SECONDS. Returns True if a report went out. `send`/`push` replace
@@ -343,7 +360,7 @@ def _send_due_report(now, send, push):
             keys = [v["key"] for v in due]
             # recorded before sending, so two checks can't both send it (a crash mid-send retries later)
             reports = state.setdefault("reports", {})
-            reports[slot] = {"tried_at": _iso(now), "sent_at": None, "keys": keys, "why": ""}
+            reports[slot] = {"tried_at": _iso(now), "sent_at": None, "keys": keys, "why": "", "text": text}
             state["reports"] = dict(sorted(reports.items())[-120:])
         if due or changed:  # not every minute for nothing: in the sync folder each write is a Drive upload
             write_json(PATH, state)
@@ -355,11 +372,23 @@ def _send_due_report(now, send, push):
         return False
 
     ok, why = send(text)  # outside the lock: the network can take a while
+    addition, addition_record = None, None
+    if ok:
+        try:
+            import AI_Addition
+            addition, addition_record = AI_Addition.take_approved(slot)
+            if addition:
+                added, _ = send(addition)  # right after the report, as its own message
+                addition_record["sent"] = added
+        except Exception as e:  # Claude's addition must never cost the report
+            log(f"WARNING: Claude's addition failed: {type(e).__name__}: {e}")
 
     with locked(PATH):
         state = load_state()
         report = state.setdefault("reports", {}).setdefault(slot, {})
         report["why"] = why
+        if addition_record:
+            report["ai_addition"] = addition_record  # Claude's text + your yes / no / no reply
         push_failure = False
         if ok:
             report["sent_at"] = _iso(datetime.now())
@@ -372,7 +401,8 @@ def _send_due_report(now, send, push):
 
     if ok:
         log(f"friend report sent ({len(keys)} violation{'s' if len(keys) != 1 else ''})")
-        push(f"Your friend was just messaged on Discord:\n\n{text}")
+        sent_addition = addition if addition and addition_record.get("sent") else ""
+        push(f"Your friend was just messaged on Discord:\n\n{text}" + (f"\n\n{sent_addition}" if sent_addition else ""))
     else:
         log(f"friend report NOT sent: {why}; retrying in {DIGEST_RETRY_SECONDS // 60} min")
         if push_failure:

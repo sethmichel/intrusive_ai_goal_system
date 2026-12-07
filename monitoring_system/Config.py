@@ -89,7 +89,9 @@ GOALS_SECRETS_PATH = os.path.join(SECRETS_DIR, "activity_tracker_goals_SECRETS.j
 CLAUDE_API_KEY_PATH = os.path.join(SECRETS_DIR, "claude_api_key_SECRETS.txt")
 # where each machine's Google Drive folders are ({"<key>": "<folder>"}, more keys may be added), see Sync.py.
 # The Secrets folder isn't synced, so each machine needs its own copy
-SYNC_FILE_LOCATIONS_PATH = os.path.join(SECRETS_DIR, "file_locations.json.txt")
+SYNC_FILE_LOCATIONS_PATH = os.path.join(SECRETS_DIR, "file_locations.json")
+# its name before v1.7 (still read if the new one isn't there, e.g. a machine not renamed yet)
+SYNC_FILE_LOCATIONS_OLD_PATH = os.path.join(SECRETS_DIR, "file_locations.json.txt")
 
 # ── two-machine sync (Sync.py, Sync_Checks.py): the PC and the laptop act as one machine through a Google Drive
 # folder. Each machine writes only its own subfolder (pc/ or laptop/) and reads both ──
@@ -102,6 +104,7 @@ REPORT_STARTUP_WAIT_SECONDS = 300
 SYNC_LATE_HOURS = 24  # the other machine's data for a day arriving later than this after the day ended = "synced late"
 MACHINE_SILENT_DAYS = 7  # the other machine not checking in for this long = a violation ("went silent")
 MACHINE_SILENT_WARN_DAYS_BEFORE = (2, 1)  # warnings (phone + popup, not the friend) this many days before that
+DRIVE_WARNING_REPEAT_SECONDS = 3600  # Google Drive for desktop not running: popup + phone push this often (v1.7)
 INTERNET_CHECK_HOST = "drive.google.com"  # reachable = this machine was online for the "synced late" check
 
 # ── blocked-content push notifications (Push_Notifier.py) ──
@@ -173,14 +176,46 @@ CAMERA_RECHECK_SECONDS = 30  # ...checking again this often, then work mode ends
 WORK_GOAL_MIN_HOURS = 3
 WORK_GOAL_MAX_HOURS = 16
 WORK_GOAL_DEADLINE_HOUR = 15  # today's goal (and today's library day) has to be set before 3:00 PM
-LONG_WORK_DAY_HOURS = 5  # every rolling 7 days needs at least one day with this much work mode time...
-LONG_WORK_DAY_WINDOW_DAYS = 7  # ...in this many days (a rolling window, not calendar weeks)
-FREE_PASS_COOLDOWN_DAYS = 14  # one free day pass, usable again this many days after the last one
+# Weekly rules use calendar weeks, Sunday through Saturday (v1.7; v1.6 used rolling 7-day windows). A week is
+# judged once its Saturday is over. Only weeks starting on or after tracking_start are judged.
+WEEK_FIRST_WEEKDAY = 6  # Python's weekday() of the first day of the week: 6 = Sunday
+LONG_WORK_DAY_HOURS = 5  # every week (Sun-Sat) needs at least one day with this much work mode time
+FREE_PASS_COOLDOWN_WEEKS = 2  # one free day pass; after using it, it's back on the Sunday 2 weeks after that week's Sunday
 DAY_JUDGE_DELAY_SECONDS = 300  # a finished day is judged this long after midnight (work mode's midnight save first)
 
+# ── video games (Games.py, v1.7): not violations -- games are simply blocked ──
+# A game = an app run from a Steam library (...\steamapps\common\...), or one in the games list (games_list.json in
+# the sync folder; every app put in the "Games" category on the monitoring screen is added to it, and never taken
+# out again). Only the game in front counts. Times are both machines' together.
+GAMES_CATEGORY = "Games"  # the category in Categorizing_Items.json whose apps are added to the games list
+GAMES_ALLOWED_FROM_HOUR = 14  # every game is blocked from midnight until 2:00 PM, every day
+GAME_DAILY_LIMIT_HOURS = 2  # then blocked until midnight (and then the 2 PM rule)
+GAME_DAILY_WARN_HOURS = 1.5  # a popup at this much game time today...
+GAME_DAILY_WARN_EVERY_MINUTES = 10  # ...and again this often until the limit
+GAME_WEEKLY_LIMIT_HOURS = 20  # per week (Sun-Sat); then blocked until the week is over
+GAME_WEEKLY_WARN_HOURS = 15
+GAME_WEEKLY_WARN_EVERY_MINUTES = 30
+GAME_CUTOFF_WARNING_MINUTES = 5  # warning before any cut-off (a limit, or midnight's 2 PM block), to save the game
+GAME_CLOSE_BLOCKED = True  # a blocked game in front is closed (False: only the block overlay, like work mode)
+GAME_CLOSE_GRACE_SECONDS = 15  # a blocked game is asked to close, and force-closed after this long
+GAME_TIME_SAVE_SECONDS = 60  # game time still running is written to game_time.csv this often
+# never games, even in the games list / a Steam folder: the Steam client itself (games run from it) and Steam's tools
+NOT_GAMES = frozenset({
+    "steam.exe", "steamwebhelper.exe", "steamservice.exe", "gameoverlayui.exe", "gameoverlayui64.exe",
+    "steamerrorreporter.exe", "steamerrorreporter64.exe", "crashhandler.exe", "unitycrashhandler64.exe",
+    "unitycrashhandler32.exe", "crashreportclient.exe", "vrmonitor.exe", "vrserver.exe",
+})
+
+# ── pomodoro timer (Pomodoro.py, v1.7): no rules, just a timer that runs in the tracker ──
+POMODORO_PRESET_MINUTES = (50, 40, 30, 20)  # the Pomodoro screen's buttons (plus "custom")
+POMODORO_MAX_SECONDS = 12 * 3600
+
 # ── library visits (Library.py) ──
-LIBRARY_VISITS_PER_WEEK = 1  # approved library photos needed in every rolling LIBRARY_WINDOW_DAYS days
-LIBRARY_WINDOW_DAYS = 7
+LIBRARY_VISITS_PER_WEEK = 1  # approved library photos needed every week (Sun-Sat)
+# v1.7 treadmill (Treadmill.py), a trial: one photo of the treadmill's display a week (Sun-Sat) showing at least
+# this many minutes. Never a violation; switched on/off on its GUI screen (Settings.py, synced).
+TREADMILL_MIN_MINUTES = 15
+TREADMILL_DIR = os.path.join(DATA_DIR, "treadmill")
 LIBRARY_REQUEST_HOUR, LIBRARY_REQUEST_MINUTE = 9, 30  # on a library day the photo is asked for at 9:30 AM...
 LIBRARY_SUBMIT_HOURS = 4  # ...(or when the day is made a library day, if later) and is due this many hours after
 LIBRARY_REMINDER_MINUTES = 60  # a second reminder this long before it's due
@@ -206,6 +241,11 @@ NETWORK_TIMEOUT_SECONDS = 20  # a Pushover / Discord request gives up after this
 # DIGEST_HOUR (or the first moment after it that the tracker runs), with every violation due by then.
 DIGEST_HOUR = 9
 DIGEST_RETRY_SECONDS = 1800  # a report that didn't go through (offline) is retried this often
+# v1.7: Claude's joke/poem added after the report, only with your OK (AI_Addition.py). This long before the report
+# the bot DMs YOU (user_snowflake_id) Claude's text; reply "yes" before the report goes out to add it.
+AI_ADDITION_ENABLED = True
+AI_ADDITION_MODEL = "claude-haiku-5-5"
+AI_ADDITION_ASK_MINUTES_BEFORE = 10
 ACCOUNTABILITY_CHECK_SECONDS = 60  # deadlines, finished days and the 9 AM report are checked this often
 
 # ── kill detection (Run_Guard.py, Event_Log.py) ──

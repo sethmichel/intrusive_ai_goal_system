@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import threading
+import time
 import tkinter as tk
 import traceback
 import urllib.error
@@ -23,16 +24,18 @@ send_output_to_log()
 
 import Claude_Vision
 import Discord_Notifier
+import Games
 import Library
 import Long_Term_Goals
 import Sync
 import Sync_Checks
+import Treadmill
 import Update_Window
 import Violations
 import Work_Goals
-from Config import (BLOCKED_CATEGORY, FREE_PASS_COOLDOWN_DAYS, LIBRARY_VISITS_PER_WEEK, LIBRARY_WINDOW_DAYS,
-                    LOG_PATH, LONG_WORK_DAY_HOURS, NEXT_SUBGOAL_HOURS, SERVER_HOST, SERVER_PORT, SUBGOAL_MAX_DAYS,
-                    UPDATE_WINDOW_HISTORY_IN_REPORT)
+from Config import (BLOCKED_CATEGORY, FREE_PASS_COOLDOWN_WEEKS, LIBRARY_VISITS_PER_WEEK, LOG_PATH,
+                    LONG_WORK_DAY_HOURS, NEXT_SUBGOAL_HOURS, POMODORO_MAX_SECONDS, POMODORO_PRESET_MINUTES,
+                    SERVER_HOST, SERVER_PORT, SUBGOAL_MAX_DAYS, UPDATE_WINDOW_HISTORY_IN_REPORT)
 from Item_Categories import check_new_category_name, get_category_names, set_category
 from Server import CONTROL_HEADER, CONTROL_HEADER_VALUE, GUI_PID_HEADER
 from Summary_Reader import (DAY_ABBREVIATIONS, UNCATEGORIZED, category_kind, category_totals, format_day_label,
@@ -91,6 +94,7 @@ COLOR_MET = "#2e7d32"
 COLOR_WORK_ON = "#2e7d32"
 COLOR_WORK_PAUSED = "#ef6c00"
 COLOR_WARNING = "#ef6c00"
+COLOR_WEEK_BG = "#eef1f5"  # the Work Goals table's row above each week
 CATEGORIES_PER_ROW = 2  # monitoring screen's category-totals panel
 CATEGORIZE_HINT = ("Click an item's Type (or right-click it) to change its category. "
                    "Ctrl/Shift-click or Ctrl+A to pick several first.")
@@ -253,6 +257,8 @@ def make_table(parent, columns):
     tree.tag_configure("good", foreground=COLOR_MET)
     tree.tag_configure("bad", foreground=COLOR_OVERDUE, background=COLOR_OVERDUE_BG)
     tree.tag_configure("muted", foreground=COLOR_MUTED)
+    tree.tag_configure("week", background=COLOR_WEEK_BG, font=("Segoe UI", 10, "bold"))
+    tree.tag_configure("weekbad", background=COLOR_WEEK_BG, foreground=COLOR_OVERDUE, font=("Segoe UI", 10, "bold"))
     scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=scrollbar.set)
     tree.pack(side="left", fill="both", expand=True)
@@ -651,7 +657,7 @@ class WorkGoalsScreen(ttk.Frame):
     }
     LIBRARY_RULES = (f"Library: a library day needs a photo taken at the library that day, sent by 4 hours after it's "
                      f"asked for (9:30 AM, or when today is made a library day if later; today can be made one until "
-                     f"3 PM, and that can't be undone). Every {LIBRARY_WINDOW_DAYS} days in a row need "
+                     f"3 PM, and that can't be undone). Every week (Sunday to Saturday) needs "
                      f"{LIBRARY_VISITS_PER_WEEK} approved library photo{'s' if LIBRARY_VISITS_PER_WEEK != 1 else ''} "
                      f"(any day counts). Copy the photo from your phone to this PC first; HEIC is fine.")
 
@@ -723,7 +729,9 @@ class WorkGoalsScreen(ttk.Frame):
                 return
             Work_Goals.set_goal(day, hours, now)
         except ValueError as e:
-            self._show_message(str(e), error=True)
+            # a popup, not just the line of red text under the free pass (easy to miss)
+            self._show_message("")
+            messagebox.showerror(f"Set {which}'s work goal", f"{e}\n\nThe goal wasn't set.", parent=self)
             return
         entry.delete(0, "end")
         self._show_message(f"{which.capitalize()}'s goal is set to {Work_Goals.format_hm(hours * 3600)}.")
@@ -783,7 +791,7 @@ class WorkGoalsScreen(ttk.Frame):
         if not messagebox.askyesno(
                 "Free pass", f"Use the free pass for today ({day_label(today)})?\n\nToday's work goal and library day "
                              f"won't count against you. It isn't a {LONG_WORK_DAY_HOURS}-hour day or a library visit, "
-                             f"and the next one is available {day_label(today + timedelta(days=FREE_PASS_COOLDOWN_DAYS))}.",
+                             f"and the next one is available {day_label(Work_Goals.free_pass_available_again(today))}.",
                 parent=self):
             return
         try:
@@ -850,9 +858,13 @@ class WorkGoalsScreen(ttk.Frame):
         subs = Library.submissions()
         approved = Library.approved_days()
         self.tree.delete(*self.tree.get_children())
+        shown_week = None
         for d in [tomorrow] + [today - timedelta(days=i) for i in range(WORK_LOG_DAYS)]:
             if d == tomorrow and d not in goal_by_day and d not in library_days:
                 continue
+            if Work_Goals.week_start(d) != shown_week:
+                shown_week = Work_Goals.week_start(d)
+                self._insert_week_row(shown_week, worked, approved, start, today)
             result = Work_Goals.day_result(d, goal_by_day, worked, today, start, passes)
             library_text, library_missed = self._library_cell(d, library_days, subs, approved, now)
             goal = goal_by_day.get(d)
@@ -867,6 +879,22 @@ class WorkGoalsScreen(ttk.Frame):
                 self.RESULT_LABELS.get(result, result),
                 library_text,
             ), tags=tag)
+
+    def _insert_week_row(self, first, worked, approved, start, today):
+        """A header row above each week (Sun-Sat): its 5-hour day and library visits."""
+        days = [first + timedelta(days=i) for i in range(7)]
+        long_day = next((d for d in days if d <= today and Work_Goals.is_long_day(d, worked)), None)
+        visits = sum(1 for d in days if d in approved)
+        over = days[-1] < today
+        if not Work_Goals.week_is_judged(first, start):
+            five, library, tag = "Not judged", "(the week started before tracking)", ("week",)
+        else:
+            five = (f"{LONG_WORK_DAY_HOURS}h day: {day_label(long_day)}" if long_day else
+                    f"No {LONG_WORK_DAY_HOURS}h day" + ("" if over else " yet"))
+            library = f"Library visits: {visits} of {LIBRARY_VISITS_PER_WEEK}"
+            failed = over and (long_day is None or visits < LIBRARY_VISITS_PER_WEEK)
+            tag = ("weekbad",) if failed else ("week",)
+        self.tree.insert("", "end", values=(f"Week of {day_label(first)}", "", "", five, library), tags=tag)
 
     def _show_library_state(self, now, start):
         plan = Library.today_plan(now)
@@ -885,48 +913,306 @@ class WorkGoalsScreen(ttk.Frame):
         else:
             text, style = (f"Today was a library day, and no photo was approved by {clock(plan['deadline'])}."), \
                 "Error.TLabel"
-        visits, first = Library.visits_in_window(now.date())
-        text += (f" Library visits in the last {LIBRARY_WINDOW_DAYS} days (since {day_label(first)}): {visits} of "
-                 f"{LIBRARY_VISITS_PER_WEEK}.")
-        if visits < LIBRARY_VISITS_PER_WEEK and start is not None and first >= start:
-            text += " Without one today, tonight goes in your friend's report."
-            if style in ("TLabel", "Good.TLabel"):
+        visits, first, last = Library.visits_this_week(now.date())
+        text += f" Library visits this week ({day_label(first)} - {day_label(last)}): {visits} of {LIBRARY_VISITS_PER_WEEK}."
+        if visits < LIBRARY_VISITS_PER_WEEK and Work_Goals.week_is_judged(first, start):
+            days_left = (last - now.date()).days
+            if days_left == 0:
+                text += " Without one today, this week goes in your friend's report."
+            else:
+                text += f" Needed by {day_label(last)} ({days_left + 1} days left, today included)."
+            if style in ("TLabel", "Good.TLabel") and days_left <= 1:
                 style = "Warning.TLabel"
         self.library_state.configure(text=text, style=style)
 
     def _show_long_day_state(self, today, worked, start):
-        last, needed_by = Work_Goals.long_day_status(today, worked, start)
+        week = Work_Goals.long_day_week_status(today, worked, start)
         hours = LONG_WORK_DAY_HOURS
+        span = f"{day_label(week['first'])} - {day_label(week['last'])}"
         style = "TLabel"
-        if needed_by is None:
-            text = f"{hours}-hour days count from the tracker's first full day."
-        elif last == today:
-            text, style = (f"Today is a {hours}-hour day. The next one is needed by {day_label(needed_by)}."), \
-                "Good.TLabel"
+        if week["long_day"] is not None:
+            when = "today" if week["long_day"] == today else day_label(week["long_day"])
+            text, style = f"This week's {hours}-hour day ({span}): done {when}.", "Good.TLabel"
+        elif not week["judged"]:
+            text = (f"This week ({span}) started before tracking did, so it isn't judged. Weekly rules count from "
+                    f"the first full week.")
         else:
-            since = f"Last {hours}-hour day: {day_label(last)}." if last else f"No {hours}-hour day yet."
-            if needed_by < today:
-                text, style = (f"{since} One was needed by {day_label(needed_by)}: every day until there is one goes "
-                               f"in your friend's report."), "Error.TLabel"
+            days_left = (week["last"] - today).days
+            if days_left == 0:
+                text, style = (f"No {hours}-hour day this week ({span}) yet: today is the last chance, or this week "
+                               f"goes in your friend's report."), "Error.TLabel"
             else:
-                when = "today" if needed_by == today else day_label(needed_by)
-                text = f"{since} The next one is needed by {when}."
-                if needed_by <= today + timedelta(days=1):
+                text = (f"No {hours}-hour day this week ({span}) yet: needed by {day_label(week['last'])} "
+                        f"({days_left + 1} days left, today included).")
+                if days_left <= 1:
                     style = "Warning.TLabel"
         self.long_day_state.configure(text=text, style=style)
 
     def _show_pass_state(self, today, passes):
         available, next_day, last = Work_Goals.free_pass_status(today)
         if today in passes:
-            text, style = ("Free pass used today: today's work goal and library day don't count against you."), \
-                "Good.TLabel"
+            text, style = ("Free pass used today: today's work goal and library day don't count against you. "
+                           f"The next one is available {day_label(next_day)}."), "Good.TLabel"
         elif available:
             used = f", last used {day_label(last)}" if last else ""
-            text, style = f"Free pass: available (one every {FREE_PASS_COOLDOWN_DAYS} days{used}).", "TLabel"
+            text, style = (f"Free pass: available (one every {FREE_PASS_COOLDOWN_WEEKS} weeks{used})."), \
+                "TLabel"
         else:
             text, style = f"Free pass: used {day_label(last)}; available again {day_label(next_day)}.", "Muted.TLabel"
         self.pass_state.configure(text=text, style=style)
         self.pass_button.configure(state="normal" if available else "disabled")
+
+
+class GamesScreen(ttk.Frame):
+    """Misc > Games Data: game time today and this week (both computers), against the limits (Games.py)."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        ttk.Label(self, text="Games Data", style="Heading.TLabel").pack(anchor="w", padx=16, pady=(12, 6))
+        tk.Label(self, text=f"Games are blocked until {Games.allowed_from_label()} every day.", bg=COLOR_BG,
+                 fg=COLOR_WARNING, font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=16, pady=(0, 4))
+        ttk.Label(self, text=Games.rules_text(), style="Muted.TLabel", wraplength=1100, justify="left").pack(
+            anchor="w", padx=16, pady=(0, 16))
+        grid = ttk.Frame(self)
+        grid.pack(anchor="w", padx=16)
+        self.values = {}
+        for row, (key, title) in enumerate((("today", "Today"), ("week", "This week"))):
+            ttk.Label(grid, text=title, style="CategoryTime.TLabel").grid(row=row, column=0, sticky="w", pady=6)
+            value = tk.Label(grid, bg=COLOR_BG, fg=COLOR_TEXT, font=("Segoe UI", 28, "bold"))
+            value.grid(row=row, column=1, sticky="w", padx=(24, 16))
+            detail = ttk.Label(grid, style="Muted.TLabel")
+            detail.grid(row=row, column=2, sticky="w")
+            self.values[key] = (value, detail)
+        self.blocked = ttk.Label(self, style="Warning.TLabel", wraplength=1100, justify="left")
+        self.blocked.pack(anchor="w", padx=16, pady=(16, 0))
+        ttk.Label(self, text="Both computers' game time, updated about once a minute while a game is open.",
+                  style="Muted.TLabel").pack(anchor="w", padx=16, pady=(8, 0))
+
+    def refresh(self):
+        now = datetime.now()
+        s = Games.status(now)
+        first = Work_Goals.week_start(now.date())
+        for key, limit, extra in (("today", s["daily_limit"], day_label(now.date())),
+                                  ("week", s["weekly_limit"], Work_Goals.week_label(first))):
+            value, detail = self.values[key]
+            over = s[key] >= limit
+            value.configure(text=format_seconds(s[key]), fg=COLOR_OVERDUE if over else COLOR_TEXT)
+            detail.configure(text=f"of {format_seconds(limit)}  ({extra})")
+        self.blocked.configure(text=f"Games are blocked right now: {s['blocked'][0]}." if s["blocked"] else "")
+
+
+class TreadmillScreen(ttk.Frame):
+    """Misc > Treadmill: the treadmill trial (Treadmill.py): its on/off switch, this week, the photo button, and
+    the last 8 weeks."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        ttk.Label(self, text="Treadmill", style="Heading.TLabel").pack(anchor="w", padx=16, pady=(12, 6))
+        ttk.Label(self, text=Treadmill.rules_text(), style="Muted.TLabel", wraplength=1100, justify="left").pack(
+            anchor="w", padx=16, pady=(0, 10))
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=16, pady=(0, 6))
+        self.enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row, text="Treadmill trial on (both computers)", variable=self.enabled_var,
+                        command=self._toggle).pack(side="left")
+        self.photo_button = ttk.Button(row, text="Send treadmill photo…", command=self._send_photo)
+        self.photo_button.pack(side="right")
+        self.state = ttk.Label(self, wraplength=1100, justify="left")
+        self.state.pack(anchor="w", padx=16, pady=(4, 10))
+        table, self.tree = make_table(self, [("week", "Week", 220, "w", False),
+                                             ("result", "Result", 160, "w", False),
+                                             ("minutes", "Best reading", 120, "e", False),
+                                             ("photos", "Photos sent", 110, "e", False)])
+        table.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+
+    def refresh(self):
+        on = Treadmill.enabled()
+        self.enabled_var.set(on)
+        self.photo_button.configure(state="normal" if on else "disabled")
+        today = date.today()
+        weeks = Treadmill.history(today)
+        this = weeks[0]
+        if not on:
+            text, style = "The treadmill trial is off. Switch it on to send photos.", "Muted.TLabel"
+        elif this["approved"]:
+            text, style = (f"This week ({Work_Goals.week_label(this['first'])}) is done: "
+                           f"{this['approved'].get('minutes')} minutes.", "Good.TLabel")
+        elif this["pending"]:
+            text, style = "This week's photo is waiting for Claude (it's retried automatically).", "Muted.TLabel"
+        else:
+            left = (this["last"] - today).days
+            text = (f"This week ({Work_Goals.week_label(this['first'])}): no approved treadmill photo yet. "
+                    f"{left} day{'s' if left != 1 else ''} left after today.")
+            style = "Warning.TLabel"
+        self.state.configure(text=text, style=style)
+        self.tree.delete(*self.tree.get_children())
+        for w in weeks:
+            if w["approved"]:
+                result, minutes = "Done", f"{w['approved'].get('minutes')} min"
+            elif w["pending"]:
+                result, minutes = "Waiting for Claude", ""
+            else:
+                result = "In progress" if w is this else ("Not done" if w["count"] else "No photo")
+                minutes = ""
+            self.tree.insert("", "end", values=(Work_Goals.week_label(w["first"]), result, minutes, w["count"]))
+
+    def _toggle(self):
+        on = bool(self.enabled_var.get())
+        Treadmill.set_enabled(on)
+        self.refresh()
+
+    def _send_photo(self):
+        path = filedialog.askopenfilename(parent=self, title="Treadmill photo taken this week", filetypes=IMAGE_TYPES)
+        if not path:
+            return
+        self.photo_button.configure(state="disabled")
+        self.state.configure(text="Reading the treadmill photo with Claude… (a few seconds)", style="Muted.TLabel")
+        run_in_background(self, lambda: Treadmill.submit_photo(path), self._checked)
+
+    def _checked(self, result, error):
+        self.refresh()
+        if error is not None:
+            messagebox.showerror("Treadmill photo", f"Something went wrong: {type(error).__name__}: {error}\n\n"
+                                                    f"Details are in {LOG_PATH}", parent=self)
+            return
+        status, message = result
+        if status == Treadmill.APPROVED:
+            messagebox.showinfo("Treadmill photo approved", message, parent=self)
+        elif status == Treadmill.PENDING:
+            messagebox.showinfo("Treadmill photo saved", message, parent=self)
+        elif status == Treadmill.REJECTED:
+            messagebox.showwarning("Treadmill photo not accepted", message, parent=self)
+        else:
+            messagebox.showerror("Treadmill photo not sent", message, parent=self)
+
+
+class PomodoroScreen(ttk.Frame):
+    """The pomodoro timer (monitoring_system/Pomodoro.py). It runs in the tracker: this screen only starts,
+    pauses, resumes and cancels it, and counts down between the tracker's status replies."""
+
+    EXPLANATION = ("A countdown timer that rings when it's done. It keeps running with this window closed. In work "
+                   "mode it pauses when work mode pauses (and the idle time work mode didn't count is put back on "
+                   "it), resumes when you resume work mode, and pauses if work mode ends.")
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        ttk.Label(self, text="Pomodoro", style="Heading.TLabel").pack(anchor="w", padx=16, pady=(12, 6))
+        ttk.Label(self, text=self.EXPLANATION, style="Muted.TLabel", wraplength=900, justify="left").pack(
+            anchor="w", padx=16, pady=(0, 12))
+        self.clock = tk.Label(self, text="--:--", bg=COLOR_BG, fg=COLOR_TEXT, font=("Segoe UI", 64, "bold"))
+        self.clock.pack(anchor="w", padx=16)
+        self.state = ttk.Label(self, wraplength=900, justify="left")
+        self.state.pack(anchor="w", padx=16, pady=(0, 10))
+
+        controls = ttk.Frame(self)
+        controls.pack(anchor="w", padx=16, pady=(0, 12))
+        self.pause_button = ttk.Button(controls, text="Pause", command=self._pause_or_resume)
+        self.pause_button.pack(side="left")
+        self.cancel_button = ttk.Button(controls, text="Cancel timer", command=self._cancel)
+        self.cancel_button.pack(side="left", padx=(8, 0))
+
+        ttk.Label(self, text="Start a timer", style="CategoryTime.TLabel").pack(anchor="w", padx=16, pady=(6, 4))
+        presets = ttk.Frame(self)
+        presets.pack(anchor="w", padx=16)
+        for minutes in POMODORO_PRESET_MINUTES:
+            ttk.Button(presets, text=f"{minutes} min", width=10,
+                       command=lambda m=minutes: self._start(m * 60)).pack(side="left", padx=(0, 8))
+        custom = ttk.Frame(self)
+        custom.pack(anchor="w", padx=16, pady=(10, 0))
+        ttk.Label(custom, text="Custom:").pack(side="left")
+        self.hours = ttk.Spinbox(custom, from_=0, to=POMODORO_MAX_SECONDS // 3600, width=4)
+        self.hours.set("0")
+        self.hours.pack(side="left", padx=(8, 4))
+        ttk.Label(custom, text="h").pack(side="left")
+        self.minutes = ttk.Spinbox(custom, from_=0, to=59, width=4)
+        self.minutes.set("25")
+        self.minutes.pack(side="left", padx=(12, 4))
+        ttk.Label(custom, text="min").pack(side="left")
+        ttk.Button(custom, text="Start", command=self._start_custom).pack(side="left", padx=(12, 0))
+        self.message = ttk.Label(self, style="Muted.TLabel", wraplength=900, justify="left")
+        self.message.pack(anchor="w", padx=16, pady=(10, 0))
+
+    def refresh(self):
+        self.update_view()
+
+    def update_view(self):
+        """Called every second by the App (and after every status reply)."""
+        timer = self.app.pomodoro_now()
+        if self.app.tracker_status is None:
+            self.clock.configure(text="--:--", fg=COLOR_MUTED)
+            self.state.configure(text="The tracker isn't running, so the timer can't be used.", style="Error.TLabel")
+            self.pause_button.configure(state="disabled")
+            self.cancel_button.configure(state="disabled")
+            return
+        if not timer.get("active"):
+            self.clock.configure(text="--:--", fg=COLOR_MUTED)
+            self.state.configure(text="No timer running.", style="Muted.TLabel")
+            self.pause_button.configure(text="Pause", state="disabled")
+            self.cancel_button.configure(state="disabled")
+            return
+        self.clock.configure(text=format_timer(timer["remaining"]),
+                             fg=COLOR_TEXT if timer["running"] else COLOR_WORK_PAUSED)
+        length = format_timer(timer["duration"])
+        if timer["running"]:
+            text, style = f"Running ({length} timer).", "TLabel"
+        else:
+            by = timer.get("paused_by")
+            why = {"work mode": " because work mode paused (it resumes when you resume work mode)",
+                   "work mode ended": " because work mode ended"}.get(by, "")
+            text, style = f"PAUSED{why}. Press Resume to keep going ({length} timer).", "Warning.TLabel"
+        if timer.get("added_back"):
+            text += f" {format_seconds(timer['added_back'])} of time away from the desk was put back on it."
+        self.state.configure(text=text, style=style)
+        self.pause_button.configure(text="Pause" if timer["running"] else "Resume", state="normal")
+        self.cancel_button.configure(state="normal")
+
+    def _request(self, path):
+        reply = tracker_request(path, "POST")
+        if reply is None:
+            messagebox.showerror("Pomodoro", "The tracker didn't answer. Is it running?", parent=self)
+            return
+        if not reply.get("ok") and reply.get("message"):
+            self.message.configure(text=reply["message"], style="Error.TLabel")
+        else:
+            self.message.configure(text="", style="Muted.TLabel")
+        self.app._apply_status(reply)
+
+    def _start(self, seconds):
+        timer = self.app.pomodoro_now()
+        if timer.get("active") and not messagebox.askyesno(
+                "Pomodoro", f"Replace the timer that's running ({format_timer(timer['remaining'])} left)?",
+                parent=self):
+            return
+        self._request(f"/pomodoro/start?seconds={int(seconds)}")
+
+    def _start_custom(self):
+        try:
+            hours, minutes = int(self.hours.get() or 0), int(self.minutes.get() or 0)
+        except ValueError:
+            messagebox.showerror("Pomodoro", "Type whole hours and minutes, like 1 h 15 min.", parent=self)
+            return
+        if hours < 0 or not 0 <= minutes <= 59 or hours * 60 + minutes < 1:
+            messagebox.showerror("Pomodoro", "Pick at least 1 minute (minutes 0-59).", parent=self)
+            return
+        self._start(hours * 3600 + minutes * 60)
+
+    def _pause_or_resume(self):
+        timer = self.app.pomodoro_now()
+        self._request("/pomodoro/pause" if timer.get("running") else "/pomodoro/resume")
+
+    def _cancel(self):
+        if messagebox.askyesno("Pomodoro", "Cancel the timer?", parent=self):
+            self._request("/pomodoro/cancel")
+
+
+def format_timer(seconds):
+    """1500 -> '25:00', 3725 -> '1:02:05' (rounded up, so it shows 0:00 only when done)"""
+    seconds = max(0, int(seconds + 0.999))
+    hours, rest = divmod(seconds, 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
 
 
 class FriendReportsScreen(ttk.Frame):
@@ -1029,10 +1315,11 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(WINDOW_TITLE)
-        self.geometry("1100x720")
-        self.minsize(900, 460)
+        self.geometry("1400x780")
+        self.minsize(1150, 460)
         self.today = date.today()
         self.tracker_status = None  # last /work_mode/status reply, None while the tracker isn't answering
+        self._pomodoro = ({}, time.monotonic())  # the timer's status from that reply, and when it came
 
         self._setup_styles()
 
@@ -1052,6 +1339,14 @@ class App(tk.Tk):
                        direction="below").pack(side="left", padx=(8, 0))
         ttk.Button(top_bar, text="Work Goals", command=self.show_work_goals).pack(side="left", padx=(8, 0))
         ttk.Button(top_bar, text="Friend Reports", command=self.show_reports).pack(side="left", padx=(8, 0))
+        self.misc_menu = tk.Menu(self, tearoff=False)
+        self.misc_menu.add_command(label="Games Data", command=self.show_games)
+        self.misc_menu.add_command(label="Treadmill", command=self.show_treadmill)
+        ttk.Menubutton(top_bar, text="Misc", menu=self.misc_menu, direction="below").pack(side="left", padx=(8, 0))
+        # a tk.Button so its color can show the timer's state (orange with "!" while paused, on every screen)
+        self.pomodoro_button = tk.Button(top_bar, text="Pomodoro", relief="groove", padx=8, cursor="hand2",
+                                         command=self.show_pomodoro)
+        self.pomodoro_button.pack(side="left", padx=(8, 0))
         self.work_time_label = ttk.Label(top_bar, style="CategoryTime.TLabel")
         self.work_time_label.pack(side="left", padx=(16, 0))
         self.sync_label = ttk.Label(top_bar, style="Muted.TLabel")
@@ -1070,11 +1365,17 @@ class App(tk.Tk):
         self.monitoring = MonitoringScreen(container, self)
         self.work_goals = WorkGoalsScreen(container, self)
         self.reports = FriendReportsScreen(container, self)
-        for screen in (self.goals, self.monitoring, self.work_goals, self.reports):
+        self.pomodoro = PomodoroScreen(container, self)
+        self.games = GamesScreen(container, self)
+        self.treadmill = TreadmillScreen(container, self)
+        for screen in (self.goals, self.monitoring, self.work_goals, self.reports, self.pomodoro, self.games,
+                       self.treadmill):
             screen.grid(row=0, column=0, sticky="nsew")
 
         self.current = None
+        self._pomodoro_default_bg = self.pomodoro_button.cget("bg")
         self._poll_status()
+        self._tick_pomodoro()
         self.show_goals()
         self.after(DAY_CHECK_MS, self._check_day)
 
@@ -1093,8 +1394,33 @@ class App(tk.Tk):
             self.update_banner.pack_forget()
         self.after(STATUS_POLL_MS, self._poll_status)
 
+    # ── pomodoro timer (runs in the tracker) ──
+
+    def pomodoro_now(self):
+        """The timer's status, counted down locally since the tracker's last reply."""
+        timer, at = self._pomodoro
+        timer = dict(timer)
+        if timer.get("active") and timer.get("running"):
+            timer["remaining"] = max(0.0, timer.get("remaining", 0) - (time.monotonic() - at))
+        return timer
+
+    def _tick_pomodoro(self):
+        timer = self.pomodoro_now()
+        if not timer.get("active"):
+            self.pomodoro_button.configure(text="Pomodoro", bg=self._pomodoro_default_bg, fg=COLOR_TEXT)
+        elif timer.get("running"):
+            self.pomodoro_button.configure(text=f"Pomodoro {format_timer(timer['remaining'])}", bg=COLOR_WORK_ON,
+                                           fg="white", activebackground=COLOR_WORK_ON)
+        else:
+            self.pomodoro_button.configure(text=f"! Pomodoro PAUSED {format_timer(timer['remaining'])}",
+                                           bg=COLOR_WORK_PAUSED, fg="white", activebackground=COLOR_WORK_PAUSED)
+        if self.current is self.pomodoro:
+            self.pomodoro.update_view()
+        self.after(1000, self._tick_pomodoro)
+
     def _apply_status(self, status):
         self.tracker_status = status
+        self._pomodoro = ((status or {}).get("pomodoro") or {}, time.monotonic())
         if status is None:
             today = worked_seconds_by_day().get(date.today(), 0)
             self.work_time_label.configure(text=f"Today's work mode time: {format_seconds(today)}")
@@ -1180,6 +1506,18 @@ class App(tk.Tk):
     def show_reports(self):
         self.reports.refresh()
         self._show(self.reports)
+
+    def show_pomodoro(self):
+        self.pomodoro.refresh()
+        self._show(self.pomodoro)
+
+    def show_games(self):
+        self.games.refresh()
+        self._show(self.games)
+
+    def show_treadmill(self):
+        self.treadmill.refresh()
+        self._show(self.treadmill)
 
     def _check_day(self):
         """If the window stays open past midnight, refresh the screen that's showing (days, deadlines)."""

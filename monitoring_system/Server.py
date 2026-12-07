@@ -24,7 +24,9 @@ the tracker's localhost HTTP server (127.0.0.1 only). Two clients:
    usually happens before the next poll, so otherwise the phone notification would never fire.
 
 2. The GUI (gui/app.py), for work mode: GET /work_mode/status, POST /work_mode/start, POST /work_mode/stop
-   (stop only opens the friction window). These need the X-Activity-Tracker header: a custom header makes a
+   (stop only opens the friction window); and the pomodoro timer (Pomodoro.py, v1.7): POST
+   /pomodoro/start?seconds=N, /pomodoro/pause, /pomodoro/resume, /pomodoro/cancel. Every reply carries the work
+   mode status plus "pomodoro" (the timer's status). These need the X-Activity-Tracker header: a custom header makes a
    web page's fetch() need a CORS preflight, which this server never answers, so websites can't call them.
 '''
 
@@ -38,6 +40,7 @@ _lock = threading.Lock()
 
 _url_policy = None  # fn(url, kind) -> "work_mode" | None, set by the tracker (Work_Mode.url_block_reason)
 _control = None  # the WorkMode object behind /work_mode/*
+_pomodoro = None  # the Pomodoro object behind /pomodoro/*
 
 _blocked_sites = set()
 _blocked_mtime = None
@@ -52,6 +55,11 @@ def set_url_policy(policy):
 def set_control(control):
     global _control
     _control = control
+
+
+def set_pomodoro(pomodoro):
+    global _pomodoro
+    _pomodoro = pomodoro
 
 
 def _is_blocked_site(website):
@@ -102,7 +110,7 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._read_body()
         if path == "/":
             self._extension_report(body)
-        elif path in ("/work_mode/start", "/work_mode/stop"):
+        elif path in ("/work_mode/start", "/work_mode/stop") or path.startswith("/pomodoro/"):
             self._control_request(path)
         else:
             self._send_json(404, {"error": "not found"})
@@ -155,11 +163,33 @@ class _Handler(BaseHTTPRequestHandler):
                 body["ok"], body["message"] = _control.request_start()
             elif path == "/work_mode/stop":
                 body["ok"], body["message"] = _control.request_stop()
+            elif path.startswith("/pomodoro/"):
+                body["ok"], body["message"] = self._pomodoro_request(path)
             body.update(_control.status())
+            if _pomodoro is not None:
+                body["pomodoro"] = _pomodoro.status()
             self._send_json(200, body)
         except Exception as e:
             log(f"work mode request {path} failed:\n{traceback.format_exc()}")
             self._send_json(500, {"ok": False, "message": f"{type(e).__name__}: {e}"})
+
+    def _pomodoro_request(self, path):
+        if _pomodoro is None:
+            return False, "The pomodoro timer isn't running in the tracker."
+        if path == "/pomodoro/start":
+            query = dict(part.split("=", 1) for part in self.path.partition("?")[2].split("&") if "=" in part)
+            try:
+                seconds = int(query.get("seconds", ""))
+            except ValueError:
+                return False, "No timer length was given."
+            return _pomodoro.start(seconds)
+        if path == "/pomodoro/pause":
+            return _pomodoro.pause()
+        if path == "/pomodoro/resume":
+            return _pomodoro.resume()
+        if path == "/pomodoro/cancel":
+            return _pomodoro.cancel()
+        return False, "Unknown timer request."
 
     def log_message(self, format, *args):
         pass

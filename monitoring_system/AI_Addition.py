@@ -1,0 +1,208 @@
+import os
+import threading
+from datetime import datetime, time as dtime, timedelta
+
+import Discord_Notifier
+from App_Log import log
+from Config import (ACCOUNTABILITY_DIR, AI_ADDITION_ASK_MINUTES_BEFORE, AI_ADDITION_ENABLED, AI_ADDITION_MODEL,
+                    DIGEST_HOUR)
+from Json_Files import read_json, write_json
+
+'''
+Claude's addition to the friend's report (v1.7): a short joke or poem about that morning's violations, written by
+Claude Haiku (Config.AI_ADDITION_MODEL), sent right after the report, and ONLY if you said yes.
+
+  1. AI_ADDITION_ASK_MINUTES_BEFORE (10) minutes before DIGEST_HOUR (8:50 AM), if a report with violations is due
+     at 9: Claude writes the addition from the report as it stands then, and the bot DMs YOU (user_snowflake_id in
+     the Discord info file, never the friend) the text, asking for yes or no. No popup on the PC: Discord only.
+  2. Every accountability check until the report goes out, your replies are read. "yes" -> the bot answers "Got it,
+     added it."; "no" -> "OK, not adding it."; anything else -> it says so. The latest yes/no counts.
+  3. When the report is sent (Violations.send_due_report), it calls take_approved(slot): Claude's text if your last
+     reply was yes, else None (no, nothing, or something else). Then this machine stops reading replies; a later
+     reply is ignored. The report itself never waits for any of this.
+  Only the machine that judges (Sync.can_judge) asks; if the other machine ends up sending the report, it goes
+  without the addition. No violations, no request. If the report changed after asking (a new violation), the
+  addition just doesn't mention it.
+
+Local state (this machine only): data/accountability/ai_addition.json
+  {slot date: {"asked_at", "channel_id", "message_id", "ai_text", "decision": "yes"|"no"|None, "closed"}}
+The report record in violations.json keeps the report's text and the addition with its decision (Violations.py).
+'''
+
+STATE_PATH = os.path.join(ACCOUNTABILITY_DIR, "ai_addition.json")
+KEPT_SLOTS = 60
+PREFIX = "Claude's take (I approved this one):\n"
+
+SYSTEM_PROMPT = """You write a short add-on to a daily accountability report. The person ("I"/"me" in the report) \
+built a program on their own computers to make themselves work more and procrastinate less, and asked a friend to \
+hold them to it. They chose to have you add something fun after the report, which their friend will read.
+
+What the program does, so you know what the report's lines mean:
+- It tracks every app and website they use, and blocks the distracting ones outright.
+- "Work mode" is a focus timer that blocks everything except an allow list of work apps and sites. It watches \
+for keyboard and mouse activity and, when that stops, checks the webcam to see if they're still at the desk; time \
+away doesn't count.
+- Every day they must set a work goal of at least 3 hours of work mode time and then meet it. Every week (Sunday \
+to Saturday) needs at least one 5-hour work day.
+- Every week they must work from a public library at least once, proven by a photo of the library that an AI checks.
+- They have a long-term personal goal broken into subgoals with deadlines, each proven with an image an AI checks. \
+The report never says what the goal is; don't guess at it.
+- The program is built to be hard to quit: closing it is reported, and the only allowed way to stop it is a \
+2-hour "update window" for fixing the program, which is reported too.
+- Each morning at 9 AM, the friend gets a Discord message listing every rule broken since the last one.
+
+Write ONE of these, your choice:
+- a witty joke, one to three sentences, or
+- a short poem of at most six short lines.
+
+It should be about the specific failures in the report, playful teasing of the person, never cruel, never about \
+anything not in the report, and not a lecture. No paragraphs, no title, no hashtags, no emoji, no quotation \
+marks around it. Reply with only the joke or poem."""
+
+_lock = threading.Lock()
+
+
+def _iso(dt):
+    return dt.isoformat(timespec="seconds")
+
+
+def _load():
+    state = read_json(STATE_PATH, {})
+    return state if isinstance(state, dict) else {}
+
+
+def _save(state):
+    write_json(STATE_PATH, dict(sorted(state.items())[-KEPT_SLOTS:]))
+
+
+def write_addition(report_text):
+    """Claude Haiku's joke/poem about the report. Raises RuntimeError with a reason."""
+    try:
+        import anthropic
+    except ImportError:
+        raise RuntimeError("the anthropic package isn't installed") from None
+    from Claude_Vision import VisionError, _api_key
+    try:
+        key = _api_key()
+    except VisionError as e:
+        raise RuntimeError(str(e)) from None
+    client = anthropic.Anthropic(api_key=key, max_retries=1, timeout=60.0)
+    try:
+        response = client.beta.messages.create(  # beta namespace: output_config on this SDK version
+            model=AI_ADDITION_MODEL,
+            max_tokens=2000,
+            output_config={"effort": "low"},
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": f"Today's report:\n\n{report_text}"}],
+        )
+    except anthropic.APIStatusError as e:
+        raise RuntimeError(f"Claude answered with an error (HTTP {e.status_code})") from None
+    except anthropic.APIConnectionError:
+        raise RuntimeError("couldn't reach Claude (offline?)") from None
+    if response.stop_reason == "refusal":
+        raise RuntimeError("Claude declined")
+    text = "".join(block.text for block in response.content if getattr(block, "type", "") == "text").strip()
+    if not text:
+        raise RuntimeError(f"Claude returned no text (stop reason {response.stop_reason})")
+    return text[:1500]
+
+
+def _decide(text):
+    word = text.strip().lower().strip(".!? ")
+    if word in ("yes", "y", "yeah", "yep", "sure", "ok", "okay"):
+        return "yes"
+    if word in ("no", "n", "nope", "nah"):
+        return "no"
+    return None
+
+
+def tick(now, preview, report_sent):
+    """Called by the judging machine every accountability check. `preview()` returns the report that would go out
+    at the next DIGEST_HOUR (None if there's nothing to report); `report_sent(slot)` whether that slot's report
+    went out already. Asks once per slot in the window before DIGEST_HOUR, then reads your replies."""
+    if not AI_ADDITION_ENABLED:
+        return
+    report_at = datetime.combine(now.date(), dtime(DIGEST_HOUR))
+    slot = now.date().isoformat()
+    with _lock:
+        state = _load()
+        entry = state.get(slot)
+        if entry is None:
+            if not report_at - timedelta(minutes=AI_ADDITION_ASK_MINUTES_BEFORE) <= now < report_at:
+                return
+            if report_sent(slot):
+                return
+            _ask(state, slot, now, preview())
+            return
+        if entry.get("closed") or not entry.get("channel_id"):
+            return
+        if report_sent(slot) or now >= report_at + timedelta(hours=2):
+            entry["closed"] = True  # too late: later replies are ignored
+            _save(state)
+            return
+        _read_replies(state, entry)
+
+
+def _ask(state, slot, now, report_text):
+    entry = state[slot] = {"asked_at": _iso(now), "channel_id": None, "message_id": None, "ai_text": None,
+                           "decision": None, "closed": False}
+    if not report_text:
+        entry.update(closed=True, why="nothing to report")
+        _save(state)
+        return
+    try:
+        ai_text = write_addition(report_text)
+    except RuntimeError as e:
+        log(f"Claude's addition to the report wasn't written: {e}")
+        entry.update(closed=True, why=str(e))
+        _save(state)
+        return
+    entry["ai_text"] = ai_text
+    question = (f"Your friend's report goes out at {DIGEST_HOUR % 12 or 12}:00 {'AM' if DIGEST_HOUR < 12 else 'PM'}. "
+                f"Claude wrote this to send right after it:\n\n{ai_text}\n\n"
+                f"Reply **yes** to add it, or **no**. No reply (or anything else) by then = it isn't added.")
+    ok, why, channel_id, message_id = Discord_Notifier.send_to_user(question)
+    if ok:
+        entry.update(channel_id=channel_id, message_id=message_id)
+        log("Claude's addition to the report: asked you on Discord")
+    else:
+        entry.update(closed=True, why=why)
+    _save(state)
+
+
+def _read_replies(state, entry):
+    replies = Discord_Notifier.user_replies(entry["channel_id"], entry.get("last_seen_id") or entry["message_id"])
+    if not replies:
+        return
+    for message_id, text in replies:
+        decision = _decide(text)
+        entry["last_seen_id"] = message_id
+        if decision is None:
+            answer = "I only understand yes or no. Without a yes, it isn't added."
+        else:
+            entry["decision"] = decision
+            answer = "Got it, added it." if decision == "yes" else "OK, not adding it."
+        Discord_Notifier.reply_in_channel(entry["channel_id"], answer)
+    _save(state)
+    log(f"Claude's addition to the report: your answer so far: {entry.get('decision') or 'none'}")
+
+
+def take_approved(slot):
+    """When the report for `slot` is about to go out: Claude's text (with its heading) if you said yes, else None.
+    Reads your replies one last time, then stops for good. Also returns the decision for the report record:
+    (text or None, {"ai_text", "decision"} or None)."""
+    with _lock:
+        state = _load()
+        entry = state.get(slot)
+        if not entry or not entry.get("ai_text"):
+            return None, None
+        if not entry.get("closed") and entry.get("channel_id"):
+            try:
+                _read_replies(state, entry)
+            except Exception as e:  # never hold up the report
+                log(f"WARNING: reading your reply failed: {type(e).__name__}")
+        entry["closed"] = True
+        _save(state)
+        record = {"ai_text": entry["ai_text"], "decision": entry.get("decision") or "no reply"}
+        return (PREFIX + entry["ai_text"]) if entry.get("decision") == "yes" else None, record
+
