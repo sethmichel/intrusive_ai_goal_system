@@ -53,7 +53,7 @@ script refuses to install if that Python is missing the tray dependencies. It
 isn't a real installed program: there's no entry in Settings > Apps, and moving
 the repo folder breaks the shortcuts until you rerun the script.
 
-`-Lockdown` (admin PowerShell, **not used yet**; see `../design_docs/v1.5_how_work_mode_works.md`) replaces the
+`-Lockdown` (admin PowerShell, in use on the PC; see `../design_docs/v1.5_how_work_mode_works.md`) replaces the
 startup shortcut with a scheduled task that runs `--watchdog` as you, not elevated, at logon
 and every minute. `--watchdog` starts the tray if it isn't running and otherwise exits
 silently, and leaves the tracker off while an update window is open. Disabling the task
@@ -75,8 +75,8 @@ the repo's `.py` files, so **code changes only need a restart, never a rebuild**
 after adding an import of a library or standard-library module the exe doesn't have.
 `build_exe.py` scans the source for imports and self-tests the exe at the end. Open an
 update window and end ActivityTracker.exe in Task Manager before rebuilding, since a running
-exe can't be overwritten. (v1.6 added `anthropic` and `pillow-heif`, so going from v1.5 to
-v1.6 needs a rebuild.)
+exe can't be overwritten. (v1.6 added `anthropic`, so going from v1.5 to v1.6 needs a
+rebuild.)
 
 ## crashes
 

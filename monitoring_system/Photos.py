@@ -1,16 +1,19 @@
 import base64
 import io
+import os
 from datetime import datetime
 
 '''
-reading image files for the Claude checks (Claude_Vision.py): any format Pillow reads plus iPhone HEIC/HEIF
-photos (pillow-heif), the date a photo was taken (EXIF), and a JPEG small enough to send.
+reading image files for the Claude checks (Claude_Vision.py): JPEG and PNG photos only, the date a photo was
+taken (EXIF), and a JPEG small enough to send.
+
+Only JPEG/PNG: the iPhone shoots JPEG (Settings > Camera > Formats > Most Compatible).
 
 The Claude API only takes JPEG / PNG / GIF / WebP, so everything is sent as a JPEG, rotated upright (EXIF
 orientation) and shrunk to MAX_SIDE on its long edge -- about the size Claude reads images at anyway, so
 nothing it would have seen is lost and the upload stays small.
 
-Pillow and pillow-heif are imported on first use (the tray already needs Pillow).
+Pillow is imported on first use (the tray already needs it).
 '''
 
 MAX_SIDE = 1568
@@ -20,37 +23,28 @@ DATE_TIME_ORIGINAL = 36867
 DATE_TIME_DIGITIZED = 36868
 DATE_TIME = 306
 
-_heif_registered = False
+EXTENSIONS = (".jpg", ".jpeg", ".png")
+# for file pickers (the GUI's and the tracker's)
+FILE_TYPES = [("Photos (JPEG, PNG)", " ".join("*" + ext for ext in EXTENSIONS))]
 
 
 class PhotoError(Exception):
     """A readable reason the file can't be used."""
 
 
-def _image_module():
-    global _heif_registered
-    from PIL import Image
-    if not _heif_registered:
-        try:
-            import pillow_heif
-            pillow_heif.register_heif_opener()
-        except ImportError:
-            pass  # HEIC files then fail to open with a clear message below
-        _heif_registered = True
-    return Image
-
-
 def open_image(path):
-    Image = _image_module()
+    from PIL import Image
+    if not str(path).lower().endswith(EXTENSIONS):
+        ext = os.path.splitext(str(path))[1] or "(no extension)"
+        raise PhotoError(f"Only JPEG and PNG photos work, not {ext}. "
+                         f"iPhone: Settings > Camera > Formats > Most Compatible makes it take JPEGs.")
     try:
         image = Image.open(path)
         image.load()
     except FileNotFoundError:
         raise PhotoError("That file doesn't exist anymore.") from None
     except Exception as e:
-        hint = (" HEIC photos need the pillow-heif package (pip install -r computer_app/requirements.txt)."
-                if str(path).lower().endswith((".heic", ".heif")) else "")
-        raise PhotoError(f"Couldn't open it as an image ({type(e).__name__}).{hint}") from None
+        raise PhotoError(f"Couldn't open it as an image ({type(e).__name__}).") from None
     return image
 
 

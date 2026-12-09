@@ -118,6 +118,33 @@ def is_browser(process_name):
     return process_name in KNOWN_BROWSERS if process_name else False
 
 
+class _ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+
+def running_process_names():
+    """Lowercased exe names of every running process (a process list snapshot, no admin), or None if
+    Windows wouldn't give a snapshot."""
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+        return None
+    try:
+        names = set()
+        entry = _ProcessEntry()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry)
+        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            names.add(entry.szExeFile.lower())
+            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        return names
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+
 # The extension's own "blocked content" page (chrome-extension://<id>/blocked.html) that it redirects
 # blocked sites to. Treated like a blank tab: it isn't real activity, and logging it would show up as a
 # site named after the extension's random id.

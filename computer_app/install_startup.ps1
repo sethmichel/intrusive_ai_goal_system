@@ -5,7 +5,7 @@
 #                                         - shell:startup "Activity Tracker.lnk": starts monitoring + tray at logon
 #                                         - Start menu "Activity Tracker.lnk": searchable; --open starts it if it
 #                                           isn't running and opens the window
-#   .\install_startup.ps1 -Lockdown     LOCKDOWN (v1.5 part 1) -- run from an ADMIN PowerShell. Not used yet.
+#   .\install_startup.ps1 -Lockdown     LOCKDOWN (v1.5 part 1) -- run from an ADMIN PowerShell. In use on the PC.
 #                                         - replaces the startup shortcut with a scheduled task "Activity Tracker"
 #                                           that runs as you (not SYSTEM, not elevated) at logon and every minute,
 #                                           and only starts the tracker if it isn't running (--watchdog). Startup
@@ -63,11 +63,16 @@ if (Test-Path $exe) {
     $iconSource = "$exe,0"
     Write-Host "Using $exe"
 } else {
-    $pythonw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
-    if (-not $pythonw) { Write-Error "pythonw.exe isn't on PATH. Install Python from python.org (it ships pythonw.exe)."; exit 1 }
-    # the shortcuts run whichever pythonw is first on PATH -- make sure that one has the tray deps,
-    # otherwise it would fail at every login (with a popup, but still)
-    $python = Join-Path (Split-Path $pythonw) "python.exe"
+    # The python.exe / pythonw.exe on PATH may be stand-ins (the Python install manager's Python\bin\python.exe,
+    # or WindowsApps aliases) that start the real one, so ask Python where it really is and point the
+    # shortcuts/task at the real pythonw.exe beside it (signed by the PSF, so Smart App Control allows it).
+    $pyOnPath = (Get-Command python.exe -ErrorAction SilentlyContinue).Source
+    if (-not $pyOnPath) { Write-Error "python.exe isn't on PATH. Install Python from python.org (it ships pythonw.exe)."; exit 1 }
+    $python = (& $pyOnPath -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+    if (-not $python -or -not (Test-Path $python)) { Write-Error "Couldn't find the real python.exe behind $pyOnPath."; exit 1 }
+    $pythonw = Join-Path (Split-Path $python) "pythonw.exe"
+    if (-not (Test-Path $pythonw)) { Write-Error "There's no pythonw.exe next to $python. Install Python from python.org (it ships pythonw.exe)."; exit 1 }
+    # make sure that Python has the tray deps, otherwise it would fail at every login (with a popup, but still)
     & $python -c "import pystray, PIL" 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-Error "$python is missing the tray dependencies. Run:  `"$python`" -m pip install -r `"$(Join-Path $PSScriptRoot 'requirements.txt')`""

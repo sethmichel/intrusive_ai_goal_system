@@ -198,6 +198,6 @@ def retry_pending(now=None, check=None):
 def rules_text():
     return (f"Treadmill (trial, never sent to your friend): once a week (Sunday to Saturday), a photo of the "
             f"treadmill's display showing at least {TREADMILL_MIN_MINUTES} minutes on its TIME reading. Only the "
-            f"minutes count. The photo has to be taken that week; copy it from your phone to this PC first (HEIC "
-            f"is fine).")
+            f"minutes count. The photo has to be taken that week; copy it from your phone to this PC first (JPEG "
+            f"or PNG).")
 

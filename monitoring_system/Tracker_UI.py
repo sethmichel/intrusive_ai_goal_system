@@ -261,10 +261,15 @@ class TrackerUI:
 
     # ── paused (nobody at the computer) ──
 
-    def show_paused(self, not_counted_seconds, on_resume, on_quit):
-        text = (f"Nobody was detected at the computer, so the work mode timer stopped. "
-                f"{format_duration(not_counted_seconds)} of idle time wasn't counted.\n\n"
-                f"Everything work mode blocks is still blocked.")
+    def show_paused(self, not_counted_seconds, on_resume, on_quit, reason=None):
+        """reason: why it paused if it wasn't inactivity (a browser's extension not working, Browser_Guard.py)."""
+        if reason:
+            text = (f"The work mode timer stopped because of a browser:\n\n{reason}\n\n"
+                    f"Resume works once it's fixed. Everything work mode blocks is still blocked.")
+        else:
+            text = (f"Nobody was detected at the computer, so the work mode timer stopped. "
+                    f"{format_duration(not_counted_seconds)} of idle time wasn't counted.\n\n"
+                    f"Everything work mode blocks is still blocked.")
         if self._paused is not None:
             self._paused_text.configure(text=text)
             self._paused.lift()

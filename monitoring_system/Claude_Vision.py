@@ -22,7 +22,7 @@ plain rules. A refused request is re-run server-side on a fallback model (the se
 fallbacks="default"); a refusal that survives that is reported as an error.
 
 The API key is read from Config.CLAUDE_API_KEY_PATH (outside the repo; just the key on one line, or
-key=value). Images are sent as JPEG via Photos.jpeg_base64 (HEIC photos converted locally first).
+key=value). Images are sent as JPEG via Photos.jpeg_base64 (JPEG/PNG files, resized locally first).
 
 Errors raise VisionError with a message for a popup; `temporary` says whether trying again later could work
 (offline, rate limit, Claude overloaded) as opposed to a missing key or a refused image. A check gives up after

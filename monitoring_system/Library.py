@@ -40,7 +40,7 @@ library visits, proven with a photo taken at the library that Claude approves (C
     VISION_RETRY_SECONDS; it still counts as sent at the time you sent it. A deadline with a pending photo
     isn't judged until Claude has answered.
 
-The photo gets from the phone to the PC by hand (any folder); iPhone HEIC photos are fine (Photos.py).
+The photo gets from the phone to the PC by hand (any folder); JPEG or PNG only (Photos.py).
 
 File, in this machine's sync folder (Sync.py; photos in library_photos/), or data/library/ when sync is off:
   library_log.json  {"submissions": [{"id", "day", "submitted_at", "photo", "taken", "status", "reason",

@@ -41,3 +41,13 @@ python computer_app/launcher.py
 
 Then load the browser extension (see `monitoring_system/extension/HOW_TO_INSTALL.md`).
 Secret files (API keys, goals, block list, allow list) live in a folder outside the repo.
+
+## issues
+- Windows security smart app control 
+    1) The Pillow_heic library dll gets flagged. you can either turn off smart app control or you can't have this program use any heic photos. you have to make your phone take photos as jpgs or pngs. heic is super hard to convert, there are a few windows tools but it's just more overhead and harder than it sounds.
+    
+    2) it also blocks this apps exe that you build. so you have to run it as pure python. Here are the differences in doing that
+        - In Task Manager it shows as pythonw.exe / "Python", not ActivityTracker.exe. For updates, follow the same routine (python UPDATE_WINDOW.py start, then end it), but the process to end is pythonw.exe.
+        - Don't run build_exe.py on this laptop. It would create the exe again, and the next run of the install script would switch back to it.
+        - If you upgrade Python to a new version (e.g. 3.15), run install_startup.ps1 -Lockdown again. The task points at this Python version's own folder.
+        - Code changes still only need a restart, same as with the exe.

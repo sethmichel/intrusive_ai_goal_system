@@ -26,8 +26,8 @@ SKIP_FILES = {"dashboard.py"}  # the paused Pi dashboard (pywebview), not part o
 # imported in ways the scan can't see (inside functions of libraries, plugins)
 EXTRA_IMPORTS = ["PIL.IcoImagePlugin", "PIL.ImageDraw", "pystray._win32", "tkinter.ttk", "tkinter.font",
                  "tkinter.messagebox", "tkinter.simpledialog", "tkinter.filedialog", "numpy"]
-# packages whose submodules / data files load lazily (the Claude SDK, HEIC support)
-COLLECT_ALL = ["anthropic", "pillow_heif", "certifi"]
+# packages whose submodules / data files load lazily (the Claude SDK)
+COLLECT_ALL = ["anthropic", "certifi"]
 DIST_DIR = os.path.join(BASE_DIR, "dist")
 EXE_PATH = os.path.join(DIST_DIR, "ActivityTracker", "ActivityTracker.exe")
 ICON_PATH = os.path.join(BASE_DIR, "icon.ico")

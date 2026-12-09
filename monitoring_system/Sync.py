@@ -1,11 +1,9 @@
-import ctypes
 import json
 import os
 import shutil
 import socket
 import threading
 import time
-from ctypes import wintypes
 from datetime import datetime, timedelta
 
 from App_Log import log
@@ -25,6 +23,7 @@ from Config import (
 )
 from Device import DEVICE, LAPTOP, PC
 from Json_Files import locked, read_json, write_json
+from Tracker import running_process_names
 
 '''
 two-machine sync: the desktop PC and the laptop act as one machine for the accountability rules (work mode
@@ -311,31 +310,10 @@ def can_judge(now):
 
 # ── is this machine actually syncing? (Sync_Checks.py) ──
 
-class _ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
-    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wintypes.DWORD),
-                ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
-                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
-
-
 def drive_running():
     """Whether Google Drive for desktop is running (a process list snapshot, no admin)."""
-    kernel32 = ctypes.windll.kernel32
-    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
-    if not snapshot or snapshot == wintypes.HANDLE(-1).value:
-        return True  # can't tell: don't hold it against anyone
-    try:
-        entry = _ProcessEntry()
-        entry.dwSize = ctypes.sizeof(_ProcessEntry)
-        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-        while ok:
-            if entry.szExeFile.lower() == DRIVE_PROCESS:
-                return True
-            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        return False
-    finally:
-        kernel32.CloseHandle(snapshot)
+    names = running_process_names()
+    return names is None or DRIVE_PROCESS in names  # can't tell: don't hold it against anyone
 
 
 def online(timeout=5):

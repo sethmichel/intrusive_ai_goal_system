@@ -13,7 +13,7 @@ the few settings that differ per machine are in "this machine" below, everything
 # ── this machine: laptop or desktop PC (Device.py; see design_docs/how_laptops_work.md) ──
 # lockdown per machine (what it does: the "lockdown" section below)
 LOCKDOWN_ON_PC = True
-LOCKDOWN_ON_LAPTOP = False  # off while the laptop is new; True turns it on there too
+LOCKDOWN_ON_LAPTOP = True
 # kill detection counts only the time the PC was awake (Run_Guard.py): needed on a laptop, whose Modern Standby
 # freezes the tracker while Windows keeps logging events. The desktop keeps the rules it was tested with.
 SLEEP_AWARE_KILL_DETECTION = IS_LAPTOP
@@ -30,7 +30,6 @@ SERVER_PORT = 7834
 
 # ── polling ──
 POLL_INTERVAL = 3  # seconds between foreground-window checks
-NO_EXTENSION_ALERT_THRESHOLD = 10  # consecutive polls with no extension POST before beeping
 SUSPEND_GAP_SECONDS = 30  # wall-clock gap between polls above this => machine was suspended/frozen
 
 # ── summary filtering ──
@@ -115,15 +114,17 @@ BLOCKED_NOTIFICATION_PRIORITY = 1  # Pushover priority, see Push_Notifier.py
 BLOCKED_REPEAT_SECONDS = 300  # re-notify this often while a blocked item stays focused
 BLOCKED_MIN_GAP_SECONDS = 30  # never notify more often than this (stops tab-flipping spam)
 
-# ── lockdown (v1.5 part 1) ──
-# When True: a browser whose extension isn't reporting (removed, disabled, not allowed in private
-# windows, or Firefox & co.) is closed and you get a push. (The tray icon has no right-click menu either way.)
-# When False those tamper checks only log + beep. The 1-minute restart task is separate: it's only
+# ── lockdown (v1.5 part 1) + the required browser extension (Browser_Guard.py) ──
+# A browser in front whose extension isn't reporting (removed, disabled, not allowed in private windows, or
+# Firefox & co.) always gets a warning popup, pauses work mode (and the pomodoro timer), and keeps work mode from
+# starting or resuming while it's open. When LOCKDOWN_ENABLED is True that browser is also closed and you get a
+# push. (The tray icon has no right-click menu either way.) The 1-minute restart task is separate: it's only
 # installed by `computer_app/install_startup.ps1 -Lockdown`. See design_docs/v1.5_how_work_mode_works.md "Turning on lockdown".
 # Set per machine at the top of this file (LOCKDOWN_ON_PC / LOCKDOWN_ON_LAPTOP).
 LOCKDOWN_ENABLED = LOCKDOWN_ON_LAPTOP if IS_LAPTOP else LOCKDOWN_ON_PC
 EXTENSION_SILENT_SECONDS = 90  # a browser in front with no extension report for this long = tampering
 EXTENSION_GRACE_SECONDS = 20  # ...but only after it's been in front this long (browser just started)
+EXTENSION_WARNING_REPEAT_SECONDS = 300  # the "extension needed" popup comes back this often while it's not fixed
 TAMPER_REPEAT_SECONDS = 60  # don't close the same browser more often than this
 BROWSER_CLOSE_GRACE_SECONDS = 5  # ask the browser to close, force-kill it after this long
 # browsers the extension can't run in. In front at all = tampering (only these and KNOWN_BROWSERS are

@@ -27,6 +27,7 @@ import Discord_Notifier
 import Games
 import Library
 import Long_Term_Goals
+import Photos
 import Sync
 import Sync_Checks
 import Treadmill
@@ -100,7 +101,7 @@ CATEGORIZE_HINT = ("Click an item's Type (or right-click it) to change its categ
                    "Ctrl/Shift-click or Ctrl+A to pick several first.")
 TYPE_COLUMN = "#2"  # the "kind" column, as Treeview.identify_column() names it
 SHIFT_OR_CONTROL = 0x0001 | 0x0004  # event.state bits
-IMAGE_TYPES = [("Images", "*.heic *.heif *.jpg *.jpeg *.png *.webp"), ("All files", "*.*")]
+IMAGE_TYPES = Photos.FILE_TYPES
 
 
 def tracker_request(path, method="GET"):
@@ -659,7 +660,7 @@ class WorkGoalsScreen(ttk.Frame):
                      f"asked for (9:30 AM, or when today is made a library day if later; today can be made one until "
                      f"3 PM, and that can't be undone). Every week (Sunday to Saturday) needs "
                      f"{LIBRARY_VISITS_PER_WEEK} approved library photo{'s' if LIBRARY_VISITS_PER_WEEK != 1 else ''} "
-                     f"(any day counts). Copy the photo from your phone to this PC first; HEIC is fine.")
+                     f"(any day counts). Copy the photo from your phone to this PC first (JPEG or PNG).")
 
     def __init__(self, parent, app):
         super().__init__(parent)

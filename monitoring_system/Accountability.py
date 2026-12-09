@@ -6,6 +6,7 @@ from datetime import datetime
 import AI_Addition
 import Library
 import Long_Term_Goals
+import Photos
 import Sync
 import Sync_Checks
 import Treadmill
@@ -37,8 +38,6 @@ photo retries (each machine its own photos), kill detection and update windows r
 Popups go through Tracker_UI. A popup key shown once isn't shown again this run (a restart shows a still-open
 request again, which is fine).
 '''
-
-PHOTO_TYPES = [("Photos", "*.heic *.heif *.jpg *.jpeg *.png *.webp"), ("All files", "*.*")]
 
 
 def _clock(moment):
@@ -193,7 +192,7 @@ class Accountability:
         if kind == "request":
             text = (f"Today is a library day: send a photo taken at the library today by {_clock(deadline)}. "
                     f"The outside sign with its name, or the shelves inside. Copy it from your phone to this PC "
-                    f"first (HEIC is fine). No approved photo by then goes in your friend's report.")
+                    f"first (JPEG or PNG). No approved photo by then goes in your friend's report.")
         else:
             minutes = max(1, int((deadline - now).total_seconds() // 60))
             text = (f"Reminder: today's library photo is due at {_clock(deadline)} ({minutes} minutes left). "
@@ -203,7 +202,7 @@ class Accountability:
 
     def choose_library_photo(self):
         """On the Tk thread (a popup button): pick a photo, then check it in the background."""
-        self.ui.ask_open_file("Library photo taken today", PHOTO_TYPES, self._submit_library_photo)
+        self.ui.ask_open_file("Library photo taken today", Photos.FILE_TYPES, self._submit_library_photo)
 
     def _submit_library_photo(self, path):
         def work():

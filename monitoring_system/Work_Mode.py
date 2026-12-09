@@ -58,6 +58,10 @@ Inactivity (only while a session runs and isn't paused):
   CAMERA_RECHECK_SECONDS. Fixed: the face check runs again. Not fixed: work mode ends without counting
   the time since your last activity.
 
+The browser extension is required (it's what filters websites): a browser in front whose extension isn't
+reporting pauses work mode the same way (Browser_Guard.py calls pause_for_browser), and while that browser is
+still running with the problem, work mode can't be started or resumed (set_browser_check).
+
 Time is logged per day, split at midnight (a session from 11pm to 1am is 1h on each day):
   work_mode_time.csv      one row per stretch of counted time: date,start,end,seconds,session
   work_mode_sessions.csv  one row per session: session,start,end,worked_seconds,idle_seconds_not_counted,end_reason
@@ -273,8 +277,23 @@ class WorkMode:
         self._camera_problem = None   # dict while the "fix the camera" countdown is up
         self._gui_pids = {}           # GUI process id -> last time it checked in
         self._listener = None         # fn(event, now, idle_since) for "paused" / "resumed" / "ended" (Pomodoro.py)
+        self._browser_check = None    # fn() -> why a browser's extension blocks work mode, or None (Browser_Guard.py)
         self._reset_activity(datetime.now())
         self._last_state_save = datetime.now()
+
+    def set_browser_check(self, fn):
+        """fn() returns why work mode can't start or resume (a browser without a working extension is open), or
+        None. Browser_Guard.start_problem."""
+        self._browser_check = fn
+
+    def _browser_problem(self):
+        if self._browser_check is None:
+            return None
+        try:
+            return self._browser_check()
+        except Exception:  # a bug in the check shouldn't lock you out of work mode
+            log(f"WARNING: browser extension check failed:\n{traceback.format_exc()}")
+            return None
 
     def set_listener(self, fn):
         """fn(event, now, idle_since=None) is told when work mode pauses (nobody at the desk since idle_since),
@@ -371,7 +390,7 @@ class WorkMode:
             log(f"work mode resumed after a restart{' (still paused)' if state.get('paused') else ''}")
             if state.get("paused"):
                 self.ui.call(self.ui.show_paused, state.get("last_idle_not_counted", 0.0), self.resume,
-                             self.request_stop)
+                             self.request_stop, state.get("pause_reason"))
 
     def on_suspend_gap(self, end_time, now):
         """The machine slept (or the process froze) from end_time to now: don't count that gap."""
@@ -403,6 +422,13 @@ class WorkMode:
                 return False, "Work mode is already on."
             if self._starting:
                 return False, "Already checking the camera."
+        problem = self._browser_problem()  # outside the lock: it takes a process list
+        if problem:
+            log("work mode didn't start: a browser's extension isn't working")
+            return False, f"Work mode can't start: {problem}"
+        with self._lock:
+            if self._state.get("active") or self._starting:
+                return False, "Work mode is already on."
             self._starting = True
         threading.Thread(target=self._start_after_camera_check, name="work-mode-start", daemon=True).start()
         return True, "Checking the camera..."
@@ -467,12 +493,17 @@ class WorkMode:
 
     def resume(self):
         """The paused window's Resume: the timer restarts now (idle time already dropped stays dropped)."""
+        problem = self._browser_problem()
+        if problem:
+            self.ui.call(self.ui.show_message, "Work mode stays paused", problem)
+            return
         with self._lock:
             state = self._state
             if not state.get("active") or not state.get("paused"):
                 return
             now = datetime.now()
             state["paused"] = False
+            state.pop("pause_reason", None)
             state["segment_start"] = _iso(now)
             self._reset_activity(now)
             self._save(now)
@@ -551,10 +582,36 @@ class WorkMode:
         state["idle_seconds"] = state.get("idle_seconds", 0.0) + not_counted
         state["paused"] = True
         state["last_idle_not_counted"] = not_counted
+        state.pop("pause_reason", None)
         self._save(now)
         log(f"work mode paused: nobody at the computer ({not_counted / 60:.1f} idle min not counted)")
         self._tell("paused", now, now - timedelta(seconds=not_counted))
         self.ui.call(self.ui.show_paused, not_counted, self.resume, self.request_stop)
+
+    def pause_for_browser(self, reason):
+        """A browser in front without a working extension (Browser_Guard.py, every poll while it lasts): pause the
+        timer (nothing idle to drop) with reason in the paused window. True while work mode is on, so the caller
+        knows the paused window is already telling you; False when work mode is off."""
+        with self._lock:
+            state = self._state
+            if not state.get("active"):
+                return False
+            if state.get("paused") and state.get("pause_reason") == reason:
+                return True
+            now = datetime.now()
+            was_paused = state.get("paused")
+            if not was_paused:
+                if state.get("segment_start"):
+                    self._close_segment(now)
+                state["paused"] = True
+                state["last_idle_not_counted"] = 0.0
+            state["pause_reason"] = reason
+            self._save(now)
+            log("work mode paused: a browser's extension isn't working")
+            if not was_paused:
+                self._tell("paused", now, now)
+        self.ui.call(self.ui.show_paused, 0.0, self.resume, self.request_stop, reason)
+        return True
 
     # ── camera problem during work mode ──
 

@@ -40,7 +40,6 @@ def selftest(repo, out_path):
                      "Run_Guard", "Gui_Launcher", "Accountability", "Computer_Tracker", "app", "launcher"):
             importlib.import_module(name)
         import anthropic  # noqa: F401  (Claude_Vision imports it lazily)
-        import pillow_heif  # noqa: F401  (Photos imports it lazily)
         import tkinter
         root = tkinter.Tk()  # proves Tcl/Tk's data files made it into the build
         root.destroy()

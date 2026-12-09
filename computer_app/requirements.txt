@@ -4,7 +4,5 @@ Pillow>=10.0
 opencv-python>=4.8
 # Claude checks of library photos and subgoal proof (monitoring_system/Claude_Vision.py)
 anthropic>=0.102
-# iPhone HEIC photos (monitoring_system/Photos.py)
-pillow-heif>=0.16
 # only for build_exe.py (ActivityTracker.exe)
 pyinstaller>=6.0

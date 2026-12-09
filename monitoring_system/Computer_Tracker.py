@@ -1,7 +1,6 @@
 import os
 import time
 import traceback
-import winsound
 from datetime import datetime, date, timedelta
 
 from Tracker import (
@@ -25,7 +24,6 @@ from Config import (
     ACCOUNTABILITY_CHECK_SECONDS,
     POLL_INTERVAL,
     SERVER_HOST,
-    NO_EXTENSION_ALERT_THRESHOLD,
     SUSPEND_GAP_SECONDS,
     SUMMARY_IGNORED_APPS,
 )
@@ -127,11 +125,13 @@ def main():
     accountability.flush_popups()
     accountability.run()
     last_goal_check = time.monotonic()
-    guard = BrowserGuard()
+    # the extension is required: a browser without it pauses work mode, keeps it from starting, and warns
+    # (with lockdown, the browser is also closed) -- Browser_Guard.py
+    guard = BrowserGuard(ui, work)
+    work.set_browser_check(guard.start_problem)
 
     current_app = None
     current_url = ""
-    no_ext_counter = 0
     last_poll_time = datetime.now()
     session_start = None
     sync = ApiSync()
@@ -256,12 +256,8 @@ def main():
             if is_browser(process_name):
                 url = get_latest_url(process_name)
 
-                if url is None:
+                if url is None:  # its extension hasn't reported yet (police()'s guard warns if it never does)
                     blocked.check("", "")
-                    no_ext_counter += 1
-                    if no_ext_counter >= NO_EXTENSION_ALERT_THRESHOLD:
-                        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
-                        no_ext_counter = 0
                     if current_app is not None:
                         sync_session_end(now)
                         _end_session(daily_csv, now)
@@ -272,7 +268,6 @@ def main():
                     continue
 
                 if is_new_tab_url(url):
-                    no_ext_counter = 0
                     blocked.check("", "")
                     if current_app is not None:
                         sync_session_end(now)
@@ -283,11 +278,9 @@ def main():
                     time.sleep(POLL_INTERVAL)
                     continue
 
-                no_ext_counter = 0
                 new_app = process_name
                 new_url = url
             else:
-                no_ext_counter = 0
                 new_app = process_name
                 new_url = ""
 
