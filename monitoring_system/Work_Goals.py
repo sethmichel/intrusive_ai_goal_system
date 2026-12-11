@@ -19,7 +19,7 @@ from Json_Files import locked, read_json, write_json
 from Work_Mode import worked_seconds_by_day
 
 '''
-daily work goals (hours of work mode time per day), library days, and the free day pass.
+daily work goals (hours of work mode time per day) and the free day pass.
 
 Rules (enforced here, not just in the GUI):
   - every day needs a goal of at least WORK_GOAL_MIN_HOURS (3h; at most WORK_GOAL_MAX_HOURS, against typos)
@@ -31,26 +31,21 @@ Rules (enforced here, not just in the GUI):
     of work mode time. Judged once the week's Saturday is over: one violation per week without one (key
     five-hour-week-<Sunday>). Only weeks starting on or after tracking_start are judged. (v1.6 used rolling
     7-day windows, keys long-day-<day>; that rule is gone, and old keys are only ever re-sent as they are.)
-  - library days (see Library.py for the photo): today can be made a library day before 3 PM, and then can't
-    be undone; tomorrow can be switched on and off until midnight.
   - free pass: one day off, only for today (any time before midnight, never for a day that's over). After
     it's used, it's back on the Sunday FREE_PASS_COOLDOWN_WEEKS (2) weeks after the Sunday of the week it was
-    used in (used any day of the week of Sun 12/6 -> available again Sun 12/20). That day's work goal and
-    library day aren't judged. It doesn't count as a 5-hour day or a library visit.
+    used in (used any day of the week of Sun 12/6 -> available again Sun 12/20). That day's work goal isn't
+    judged. It doesn't count as a 5-hour day, and it never excuses photo checks (Photo_Checks.py).
 Days are judged from Violations.tracking_start() on, DAY_JUDGE_DELAY_SECONDS after midnight (work mode's
 midnight save happens first).
 
 Files (written by the GUI), in this machine's sync folder (Sync.py), or data/work_mode/ when sync is off:
-  work_goals.json   {"YYYY-MM-DD": {"seconds": int, "set_at": iso, "library": bool, "library_set_at": iso,
-                                    "library_changed_at": iso}}   (a day can have only the library part)
+  work_goals.json   {"YYYY-MM-DD": {"seconds": int, "set_at": iso}}   (v1.6-v1.7's library-day keys are ignored)
   free_passes.json  {"used": [{"day": "YYYY-MM-DD", "used_at": iso}]}
 
 Two machines (Sync.py): each writes only its own files; everything here reads both, merged, and the rules above
 are checked against the merged view (the laptop can't change a goal the PC already set for today):
   - a day's goal: if one was set before the day started, the latest of those (tomorrow's goal can be changed);
     otherwise the earliest one set on the day itself (today's is locked once set)
-  - a library day: the latest switch on/off made before the day started; on the day itself it can only be
-    switched on, and the earliest switch-on counts
   - free passes: every machine's used days; if two were used within the cooldown (both machines offline),
     the earliest counts and the other is ignored
 '''
@@ -112,7 +107,7 @@ def parse_hours(text):
         raise ValueError(f"Couldn't read {text!r} as hours. Use something like 3, 3.5, 3:30 or 3h30m.") from None
 
 
-# ── goals + library days ──
+# ── goals ──
 
 def _parse_time(text):
     try:
@@ -139,30 +134,8 @@ def _merge_goal(entries, day_start):
     return min(candidates, key=lambda c: c[0] or datetime.max)[::-1]
 
 
-def _merge_library(entries, day_start):
-    """(is a library day, when it was switched on) from every machine's entry for one day."""
-    changes = []  # (when, on, switched on at)
-    for entry in entries:
-        on = bool(entry.get("library"))
-        set_at = _parse_time(entry.get("library_set_at"))
-        when = _parse_time(entry.get("library_changed_at")) or set_at
-        if when is not None or on:
-            changes.append((when, on, set_at))
-    before = [c for c in changes if c[0] is not None and c[0] < day_start]
-    on, set_at = False, None
-    if before:
-        _, on, set_at = max(before, key=lambda c: c[0])
-    if not on:
-        on_the_day = [c for c in changes if c[1] and c not in before]
-        if on_the_day:
-            on = True
-            set_at = min(on_the_day, key=lambda c: c[2] or c[0] or datetime.max)[2]
-    return on, set_at if on else None
-
-
 def load_plans():
-    """{date: {"seconds": int or None, "set_at": datetime or None, "library": bool, "library_set_at": datetime or None}}
-    merged from every machine's copy."""
+    """{date: {"seconds": int or None, "set_at": datetime or None}} merged from every machine's copy."""
     by_day = {}
     for _, raw in Sync.read_all(Sync.WORK_GOALS, LOCAL_GOALS_PATH, {}):
         for day, entry in raw.items():
@@ -176,8 +149,7 @@ def load_plans():
     for d, entries in by_day.items():
         day_start = datetime.combine(d, dtime.min)
         seconds, set_at = _merge_goal(entries, day_start)
-        library, library_set_at = _merge_library(entries, day_start)
-        plans[d] = {"seconds": seconds, "set_at": set_at, "library": library, "library_set_at": library_set_at}
+        plans[d] = {"seconds": seconds, "set_at": set_at}
     return plans
 
 
@@ -193,11 +165,6 @@ def _update_own_entry(day, changes):
 def load_goals():
     """{date: goal seconds} for days that have a goal."""
     return {d: p["seconds"] for d, p in load_plans().items() if p["seconds"] is not None}
-
-
-def library_days():
-    """{date: when it was made a library day} for every library day."""
-    return {d: p["library_set_at"] for d, p in load_plans().items() if p["library"]}
 
 
 def deadline_passed(now):
@@ -230,36 +197,6 @@ def set_goal(day, hours, now=None):
         if not allowed:
             raise ValueError(reason)
         _update_own_entry(day, {"seconds": round(hours * 3600), "set_at": now.isoformat(timespec="seconds")})
-
-
-def can_set_library(day, on, now):
-    """(allowed, reason it isn't) for switching day's library flag to `on`."""
-    today = now.date()
-    is_library = day in library_days()
-    if day == today:
-        if is_library:
-            return False, "Today is already a library day, and that can't be undone."
-        if not on:
-            return False, "Today isn't a library day."
-        if deadline_passed(now):
-            return False, f"Today could only be made a library day before {hour_label(WORK_GOAL_DEADLINE_HOUR)}."
-        return True, ""
-    if day == today + timedelta(days=1):
-        return True, ""
-    return False, "Only today and tomorrow can be made library days."
-
-
-def set_library_day(day, on, now=None):
-    """Make `day` a library day (on=True) or not. Raises ValueError with a readable reason."""
-    now = now or datetime.now()
-    with locked(GOALS_PATH):
-        allowed, reason = can_set_library(day, on, now)
-        if not allowed:
-            raise ValueError(reason)
-        stamp = now.isoformat(timespec="seconds")
-        _update_own_entry(day, {"library": bool(on), "library_set_at": stamp if on else None,
-                                "library_changed_at": stamp})
-    log(f"library day {'set' if on else 'removed'} for {day.isoformat()}")
 
 
 # ── free pass ──
@@ -451,6 +388,6 @@ def rules_text():
             f"after; tomorrow's can be changed until midnight. Every week (Sunday to Saturday) needs one "
             f"{LONG_WORK_DAY_HOURS}-hour day. A missed goal, a day with no goal, or a week with no "
             f"{LONG_WORK_DAY_HOURS}-hour day goes in your friend's 9 AM report. One free pass every "
-            f"{FREE_PASS_COOLDOWN_WEEKS} weeks excuses today's goal and library day (it isn't a "
-            f"{LONG_WORK_DAY_HOURS}-hour day or a library visit); once used, it's back on the Sunday "
+            f"{FREE_PASS_COOLDOWN_WEEKS} weeks excuses today's goal (it isn't a {LONG_WORK_DAY_HOURS}-hour day, and it "
+            f"doesn't excuse photo checks); once used, it's back on the Sunday "
             f"{FREE_PASS_COOLDOWN_WEEKS} weeks after that week's Sunday.")

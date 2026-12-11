@@ -4,12 +4,12 @@ import traceback
 from datetime import datetime
 
 import AI_Addition
-import Library
 import Long_Term_Goals
+import Photo_Checks
 import Photos
+import Report_Wake
 import Sync
 import Sync_Checks
-import Treadmill
 import Update_Window
 import Violations
 import Work_Goals
@@ -25,12 +25,17 @@ the tracker's side of v1.6's accountability rules, run from Computer_Tracker.py:
   - run(), at start, after midnight and every ACCOUNTABILITY_CHECK_SECONDS, on a background thread (a slow
     network never stalls the tracker loop; a run still going makes the next call a no-op):
       1. announces update windows that ended
-      2. judges finished days and deadlines: Work_Goals.judge, Library.judge, Long_Term_Goals.judge (each
-         violation goes to Violations.record: phone push + a popup here)
-      3. the library photo request / reminder popups (with a "Choose photo" button) and the "set your next
-         subgoal" reminder (every SUBGOAL_REMINDER_SECONDS while none is set)
-      4. re-asks Claude about library photos it couldn't check yet
+      2. judges finished days and deadlines: Work_Goals.judge, Photo_Checks.judge, Long_Term_Goals.judge (each
+         violation goes to Violations.record: phone push + a popup here); a missed photo check period in beta
+         is only a popup
+      3. photo check reminders (Photo_Checks.reminders: a popup with "Choose photo…" at every
+         PHOTO_CHECK_REMINDER_HOURS mark before the next photo is due, pushed to the phone too by the judging
+         machine) and the "set your next subgoal" reminder (every SUBGOAL_REMINDER_SECONDS while none is set)
+      4. re-asks Claude about photos it couldn't check yet (this machine's), and once an hour deletes example
+         photos no check uses anymore (Photo_Checks.cleanup)
       5. sends the friend's report when it's due (Violations.send_due_report)
+      6. keeps the PC awake around the report time until the report is done (Report_Wake.tick, also at the start
+         of every run: a PC that woke itself up for the report goes back to sleep after ~2 minutes otherwise)
 Two machines (Sync.py): every run also writes this machine's status.json (at most every SYNC_STATUS_SECONDS)
 and, that often, looks at the other machine (Sync_Checks.check: "synced late" / "went silent", with popups for
 the warnings). Steps 2 and 5 run only on the lead machine, after the startup wait (Sync.can_judge); the popups,
@@ -57,6 +62,7 @@ class Accountability:
         self._last_sync_check = None
         self._judging = None  # whether this machine judged last time (logged when it changes)
         self._last_drive_warning = None
+        self._last_cleanup = None
         Violations.set_listener(self._on_violation)
 
     # ── popups ──
@@ -93,30 +99,42 @@ class Accountability:
     def _work(self):
         try:
             now = datetime.now()
+            self._report_wake(now, judged=False)  # first: a PC that just woke up on its own sleeps again in ~2 min
             Sync.write_status(now)
             for end in Update_Window.take_ended(now):
                 self.ui.call(self.ui.show_message, "Update window over",
                              f"The update window ended at {_clock(end)}. From now on the tracker has to keep running.")
             judging = Sync.can_judge(now)
             self._log_judging(judging, now)
+            beta_misses = []
             if judging:
-                for judge in (Work_Goals.judge, Library.judge, Long_Term_Goals.judge):
+                for judge in (Work_Goals.judge, Photo_Checks.judge, Long_Term_Goals.judge):
                     try:
-                        judge(now)
+                        found = judge(now)
+                        if judge is Photo_Checks.judge:
+                            beta_misses = found or []
                     except Exception:
                         log(f"WARNING: {judge.__module__}.judge failed:\n{traceback.format_exc()}")
             self.flush_popups()
-            self._library_popups(now)
+            self._beta_miss_popups(now, beta_misses)
+            try:
+                self._photo_check_popups(now, judging)
+            except Exception:
+                log(f"WARNING: photo check reminders failed:\n{traceback.format_exc()}")
             self._subgoal_reminder(now)
             if time.monotonic() - self._last_retry >= VISION_RETRY_SECONDS / 2:
                 self._last_retry = time.monotonic()
-                for status, message in Library.retry_pending(now):
-                    self.ui.call(self.ui.show_message, "Library photo", message)
                 try:
-                    for status, message in Treadmill.retry_pending(now):
-                        self.ui.call(self.ui.show_message, "Treadmill photo", message)
+                    for status, message in Photo_Checks.retry_pending(now):
+                        self.ui.call(self.ui.show_message, "Photo check", message)
                 except Exception:
-                    log(f"WARNING: treadmill photo retry failed:\n{traceback.format_exc()}")
+                    log(f"WARNING: photo check retry failed:\n{traceback.format_exc()}")
+            if self._last_cleanup is None or time.monotonic() - self._last_cleanup >= 3600:
+                self._last_cleanup = time.monotonic()
+                try:
+                    Photo_Checks.cleanup(now)
+                except Exception:
+                    log(f"WARNING: photo check cleanup failed:\n{traceback.format_exc()}")
             self._sync_checks(now)
             self._drive_check(now)
             if judging:
@@ -125,10 +143,17 @@ class Accountability:
                 except Exception:
                     log(f"WARNING: Claude's addition check failed:\n{traceback.format_exc()}")
                 Violations.send_due_report(now)
+            self._report_wake(now, judged=judging)
         except Exception:
             log(f"WARNING: accountability check failed:\n{traceback.format_exc()}")
         finally:
             self._running.release()
+
+    def _report_wake(self, now, judged):
+        try:  # keep the PC awake (it may have woken itself up) until the friend's report is done (Report_Wake.py)
+            Report_Wake.tick(now, judged)
+        except Exception:
+            log(f"WARNING: keep-awake check failed:\n{traceback.format_exc()}")
 
     # ── two machines ──
 
@@ -156,7 +181,7 @@ class Accountability:
             return
         self._last_drive_warning = time.monotonic()
         text = ("Google Drive for desktop isn't running on this computer, so its activity tracker data (work time, "
-                "goals, library photos, violations) isn't syncing with your other computer. Start Google Drive. "
+                "goals, photo checks, violations) isn't syncing with your other computer. Start Google Drive. "
                 "Nothing is lost: it syncs once Drive is back.")
         log("sync: Google Drive for desktop isn't running; warned")
         notify(text)
@@ -176,50 +201,75 @@ class Accountability:
             log(f"WARNING: sync check failed:\n{traceback.format_exc()}")
         self.flush_popups()
 
-    # ── library ──
+    # ── photo checks ──
 
-    def _library_popups(self, now):
-        plan = Library.today_plan(now)
-        kind = Library.reminder_due(now, plan)
-        if kind is None:
-            return
-        key = f"library-{now.date().isoformat()}-{kind}"
-        if key in self._shown:
-            return
-        self._shown.add(key)
-        self._shown.add(f"library-{now.date().isoformat()}-request")  # the reminder replaces the request
-        deadline = plan["deadline"]
-        if kind == "request":
-            text = (f"Today is a library day: send a photo taken at the library today by {_clock(deadline)}. "
-                    f"The outside sign with its name, or the shelves inside. Copy it from your phone to this PC "
-                    f"first (JPEG or PNG). No approved photo by then goes in your friend's report.")
-        else:
-            minutes = max(1, int((deadline - now).total_seconds() // 60))
-            text = (f"Reminder: today's library photo is due at {_clock(deadline)} ({minutes} minutes left). "
-                    f"No approved photo by then goes in your friend's report.")
-        self.ui.call(self.ui.show_choice, "library", "Library photo", text,
-                     [("Choose photo…", self.choose_library_photo), ("Later", None)])
+    def _photo_check_popups(self, now, judging):
+        """A reminder popup (and, from the judging machine, a phone push without the check's name) each time a
+        check's period reaches a PHOTO_CHECK_REMINDER_HOURS mark before its next photo is due; one popup when a
+        period can't be met anymore."""
+        for check, st, level in Photo_Checks.reminders(now):
+            key = f"photo-check-{check['id']}-{st['first']}-{st['needed']}-{level}"
+            if key in self._shown:
+                continue
+            self._shown.add(key)
+            outcome = ("It's in beta, so missing it isn't reported." if st["beta"] else
+                       "Missing it goes in your friend's report.")
+            label = f"photo check {check['label']}"
+            if level is None:
+                text = (f"{check['name']} ({label}) {Photo_Checks.describe_need(check, st, now)}. The period ends "
+                        f"{Photo_Checks.when_text(Photo_Checks._end(st['last']), now.date())}. {outcome}")
+                push = f"Photo check {check['label']} can't be met this period anymore."
+            else:
+                left = st["act_by"] - now
+                minutes = max(1, int(left.total_seconds() // 60))
+                left_text = f"{minutes // 60}h {minutes % 60:02d}m" if minutes >= 60 else f"{minutes} minutes"
+                text = (f"{check['name']} ({label}) {Photo_Checks.describe_need(check, st, now)} "
+                        f"({left_text} left). {outcome}")
+                push = (f"Photo check {check['label']}: {st['needed']} more photo{'s' if st['needed'] != 1 else ''} "
+                        f"needed, the next one within {left_text}.")
+            if judging and not st["beta"]:
+                notify(push)
+            self.ui.call(self.ui.show_choice, f"photo-check-{check['id']}", "Photo check", text,
+                         [("Choose photo…", lambda cid=check["id"], name=check["name"]: self.choose_check_photo(cid, name)),
+                          ("Later", None)])
 
-    def choose_library_photo(self):
+    def _beta_miss_popups(self, now, misses):
+        for check, first, last in misses:
+            if (now - Photo_Checks._end(last)).total_seconds() > 86400:
+                continue  # old news (a restart judges everything again)
+            key = f"photo-check-beta-miss-{check['id']}-{first}"
+            if key in self._shown:
+                continue
+            self._shown.add(key)
+            self.ui.call(self.ui.show_message, "Photo check missed (beta)",
+                         f"{check['name']} (photo check {check['label']}) wasn't done for "
+                         f"{Photo_Checks.period_label(first, last)}. It's in beta, so it doesn't go in your friend's "
+                         f"report this time; after beta it will.")
+
+    def choose_check_photo(self, check_id, name):
         """On the Tk thread (a popup button): pick a photo, then check it in the background."""
-        self.ui.ask_open_file("Library photo taken today", Photos.FILE_TYPES, self._submit_library_photo)
+        self.ui.ask_open_file(f"Photo for {name}", Photos.JPEG_FILE_TYPES,
+                              lambda path: self._submit_check_photo(check_id, name, path))
 
-    def _submit_library_photo(self, path):
+    def _submit_check_photo(self, check_id, name, path):
+        key = f"photo-check-{check_id}"
+
         def work():
             try:
-                status, message = Library.submit_photo(path)
+                status, message = Photo_Checks.submit_photo(check_id, path)
             except Exception as e:
-                log(f"library photo submit failed:\n{traceback.format_exc()}")
+                log(f"photo check submit failed:\n{traceback.format_exc()}")
                 status, message = "error", f"Something went wrong: {type(e).__name__}: {e}"
-            self.ui.call(self.ui.close_choice, "library-checking")
-            if status in (Library.REJECTED, "error"):
-                self.ui.call(self.ui.show_choice, "library", "Library photo", message,
-                             [("Choose another photo…", self.choose_library_photo), ("Close", None)])
+            self.ui.call(self.ui.close_choice, f"{key}-checking")
+            if status in (Photo_Checks.REJECTED, "error"):
+                self.ui.call(self.ui.show_choice, key, "Photo check", message,
+                             [("Choose another photo…", lambda: self.choose_check_photo(check_id, name)),
+                              ("Close", None)])
             else:
-                self.ui.call(self.ui.show_message, "Library photo", message)
-        self.ui.call(self.ui.show_choice, "library-checking", "Library photo",
+                self.ui.call(self.ui.show_message, "Photo check", message)
+        self.ui.call(self.ui.show_choice, f"{key}-checking", "Photo check",
                      "Checking the photo with Claude… (a few seconds)", [("OK", None)])
-        threading.Thread(target=work, name="library-photo", daemon=True).start()
+        threading.Thread(target=work, name="photo-check", daemon=True).start()
 
     # ── long-term goal ──
 

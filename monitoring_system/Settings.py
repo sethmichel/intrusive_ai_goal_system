@@ -12,14 +12,12 @@ File, in this machine's sync folder (Sync.SETTINGS), or data/settings.json when 
   {"<name>": {"value": ..., "updated_at": "<iso time>"}}
 Each machine writes only its own copy; reading takes, per name, the value changed most recently on any machine.
 
-Names in use:
-  treadmill_enabled   the treadmill trial (Treadmill.py), default off
+Names in use: none right now (v1.7's treadmill_enabled went with the treadmill trial in v1.8; an old copy of it
+in the file is just ignored).
 '''
 
 LOCAL_PATH = os.path.join(DATA_DIR, "settings.json")
 PATH = Sync.own_path(Sync.SETTINGS, LOCAL_PATH)
-
-TREADMILL_ENABLED = "treadmill_enabled"
 
 
 def get(name, default=None):

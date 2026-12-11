@@ -10,7 +10,6 @@ from App_Log import log
 from Config import (
     ACCOUNTABILITY_DIR,
     INTERNET_CHECK_HOST,
-    LIBRARY_DIR,
     PEER_ALIVE_FRESH_SECONDS,
     REPORT_STARTUP_WAIT_SECONDS,
     SYNC_FILE_LOCATIONS_OLD_PATH,
@@ -27,8 +26,7 @@ from Tracker import running_process_names
 
 '''
 two-machine sync: the desktop PC and the laptop act as one machine for the accountability rules (work mode
-time, work goals, library days and photos, free passes, long-term goal 1's subgoals, violations and the 9 AM
-report), through a Google Drive for desktop folder (Mirror mode) that Drive keeps the same on both machines.
+time, work goals, free passes, photo checks, long-term goal 1's subgoals, violations and the 9 AM report), through a Google Drive for desktop folder (Mirror mode) that Drive keeps the same on both machines.
 The code only reads and writes files there; Drive moves them.
 
 Where the folder is: Config.SYNC_FILE_LOCATIONS_PATH (in each machine's own Secrets folder, which isn't synced),
@@ -45,15 +43,17 @@ laptop/) and reads both, so Drive never sees two machines editing one file (no c
     status.json             {"device", "last_alive", "days": {"YYYY-MM-DD": {"first", "last"}}} (this module)
     work_mode_time.csv      work mode time (Work_Mode.py)
     work_mode_sessions.csv
-    work_goals.json         daily goals + library days (Work_Goals.py)
+    work_goals.json         daily goals (Work_Goals.py)
     free_passes.json
-    library_log.json        library photo submissions (Library.py) ...
-    library_photos/         ... and the photos
+    photo_checks_SECRETS.json             photo checks: created / edited / deleted events (Photo_Checks.py, v1.8)
+    photo_check_submissions_SECRETS.json  photos sent for them and Claude's answers (no photos kept)
+    photo_check_samples_SECRETS/          each check's good and bad example photo
     violations.json         violations + sent reports (Violations.py)
     goals_SECRETS.json      long-term goal 1's subgoals (Long_Term_Goals.py) ...
     goal_proofs_SECRETS/    ... and copies of the proof images
     game_time.csv           time a game was in front (Games.py, v1.7)
     games_list.json         apps known to be games (Games.py, v1.7)
+    settings.json           toggles both machines share (Settings.py, v1.7)
     migration.json          when this machine's old local data was copied in (migrate())
 Everything else stays local (data/ and the Secrets folder): live work mode state, run records, update windows,
 activity CSVs and summaries, and every file in Secrets.
@@ -62,7 +62,7 @@ Reading: read_all() gives every machine's copy of a file; the modules above merg
 The other machine's file can be missing, half-downloaded or malformed: then its last good version is used
 (or nothing), never an error.
 
-Who does what: the shared judges (work goals, library, long-term goal 1) and the friend's report run only on the
+Who does what: the shared judges (work goals, photo checks, long-term goal 1) and the friend's report run only on the
 "lead" machine (is_lead): the PC while it's alive (status written within PEER_ALIVE_FRESH_SECONDS), otherwise
 the laptop; a machine alone is always the lead. A machine that just started or woke up first waits
 REPORT_STARTUP_WAIT_SECONDS (settled()), so Drive can bring the other machine's newest files. Kill detection,
@@ -79,8 +79,6 @@ TIME_LOG = "work_mode_time.csv"
 SESSIONS = "work_mode_sessions.csv"
 WORK_GOALS = "work_goals.json"
 FREE_PASSES = "free_passes.json"
-LIBRARY_LOG = "library_log.json"
-LIBRARY_PHOTOS = "library_photos"
 VIOLATIONS = "violations.json"
 GOALS = "goals_SECRETS.json"
 GOAL_PROOFS = "goal_proofs_SECRETS"
@@ -88,9 +86,11 @@ STATUS = "status.json"
 MIGRATION = "migration.json"
 GAME_TIME = "game_time.csv"  # v1.7: time a game was in front (Games.py)
 GAMES_LIST = "games_list.json"  # v1.7: every app known to be a game, merged as a union (Games.py)
-TREADMILL_LOG = "treadmill_log.json"  # v1.7: treadmill photos and Claude's minutes reading (Treadmill.py)
-TREADMILL_PHOTOS = "treadmill_photos"
 SETTINGS = "settings.json"  # v1.7: toggles both machines share, latest change wins (Settings.py)
+# v1.8 photo checks (Photo_Checks.py): names, prompts and example photos are personal, hence _SECRETS
+PHOTO_CHECKS = "photo_checks_SECRETS.json"
+PHOTO_CHECK_SUBMISSIONS = "photo_check_submissions_SECRETS.json"
+PHOTO_CHECK_SAMPLES = "photo_check_samples_SECRETS"
 STATUS_DAYS_KEPT = 120
 
 
@@ -339,8 +339,6 @@ def _local_sources():
         (SESSIONS, os.path.join(WORK_MODE_DIR, "work_mode_sessions.csv")),
         (WORK_GOALS, os.path.join(WORK_MODE_DIR, "work_goals.json")),
         (FREE_PASSES, os.path.join(WORK_MODE_DIR, "free_passes.json")),
-        (LIBRARY_LOG, os.path.join(LIBRARY_DIR, "library_log.json")),
-        (LIBRARY_PHOTOS, os.path.join(LIBRARY_DIR, "photos")),
         (VIOLATIONS, os.path.join(ACCOUNTABILITY_DIR, "violations.json")),
     ]
 

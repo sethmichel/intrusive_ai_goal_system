@@ -38,7 +38,8 @@ Starting: no confirmation, but the camera must be connected and not covered (Cam
 so edits during work mode (or a kill + restart) don't change what's allowed until the next session.
 
 Stopping: the friction window (60s before "End work mode" unlocks), from the GUI's button or the paused
-window's "Quit work mode". Nothing else ends a session except an unfixed camera problem or a crash loop.
+window's "Quit work mode" (no wait there when the camera found nobody at the computer; a browser pause keeps
+it). Nothing else ends a session except an unfixed camera problem or a crash loop.
 
 Surviving restarts: the state is saved to data/work_mode/work_mode_state.json on every change, plus a
 "last alive" time every WORK_STATE_SAVE_SECONDS. On start (kill, crash, reboot) a running session
@@ -390,7 +391,7 @@ class WorkMode:
             log(f"work mode resumed after a restart{' (still paused)' if state.get('paused') else ''}")
             if state.get("paused"):
                 self.ui.call(self.ui.show_paused, state.get("last_idle_not_counted", 0.0), self.resume,
-                             self.request_stop, state.get("pause_reason"))
+                             self.quit_from_pause, state.get("pause_reason"))
 
     def on_suspend_gap(self, end_time, now):
         """The machine slept (or the process froze) from end_time to now: don't count that gap."""
@@ -491,6 +492,37 @@ class WorkMode:
             if self._state.get("active"):
                 self._end_session(datetime.now(), END_BY_USER)
 
+    def _paused_for_inactivity(self):
+        state = self._state
+        return bool(state.get("active") and state.get("paused") and not state.get("pause_reason"))
+
+    def quit_from_pause(self):
+        """The paused window's "Quit work mode": when the camera found nobody at the computer, the friction
+        window opens without its wait (you already left, there's nothing to cool off from). A pause caused by a
+        browser keeps the normal wait."""
+        with self._lock:
+            if not self._paused_for_inactivity():
+                skip_wait = False
+            else:
+                skip_wait = True
+                now = datetime.now()
+                today_seconds, session_seconds = self._today_seconds(now), self._session_seconds(now)
+        if not skip_wait:
+            return self.request_stop()
+        self.ui.call(self.ui.show_friction, today_seconds, session_seconds, self._confirm_stop_from_pause, 0)
+        return True, ""
+
+    def _confirm_stop_from_pause(self):
+        """The no-wait friction window's confirm: only ends work mode if it's still paused for inactivity
+        (Resume was clicked meanwhile → the normal friction window with its wait opens instead)."""
+        with self._lock:
+            if self._paused_for_inactivity():
+                self._end_session(datetime.now(), END_BY_USER)
+                return
+            still_active = bool(self._state.get("active"))
+        if still_active:
+            self.request_stop()
+
     def resume(self):
         """The paused window's Resume: the timer restarts now (idle time already dropped stays dropped)."""
         problem = self._browser_problem()
@@ -586,7 +618,7 @@ class WorkMode:
         self._save(now)
         log(f"work mode paused: nobody at the computer ({not_counted / 60:.1f} idle min not counted)")
         self._tell("paused", now, now - timedelta(seconds=not_counted))
-        self.ui.call(self.ui.show_paused, not_counted, self.resume, self.request_stop)
+        self.ui.call(self.ui.show_paused, not_counted, self.resume, self.quit_from_pause)
 
     def pause_for_browser(self, reason):
         """A browser in front without a working extension (Browser_Guard.py, every poll while it lasts): pause the
@@ -610,7 +642,7 @@ class WorkMode:
             log("work mode paused: a browser's extension isn't working")
             if not was_paused:
                 self._tell("paused", now, now)
-        self.ui.call(self.ui.show_paused, 0.0, self.resume, self.request_stop, reason)
+        self.ui.call(self.ui.show_paused, 0.0, self.resume, self.quit_from_pause, reason)
         return True
 
     # ── camera problem during work mode ──

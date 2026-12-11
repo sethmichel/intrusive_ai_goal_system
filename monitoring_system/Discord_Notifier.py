@@ -22,7 +22,8 @@ logged), one "key=value" per line:
     failed_workgoal_message=...   missed / unset work goals, no 5-hour day in a week
     app_exited_out_message=...    the tracker was shut off (killed) outside an update window
     update_window_mode_message=...  an update window was opened
-    library_message=...           a missed library photo, too few library visits in a week
+    photo_check_message=...       a photo check period missed, or a check changed / deleted / re-added (v1.8)
+    library_message=...           v1.6-v1.7's library visits (only for old violations still in the file)
     failed_subgoal_message=...    an overdue subgoal, or no next subgoal set in time (long-term goals
                                   themselves have no due date, so they have no message of their own)
     synced_late_message=...       the other computer's data arrived over a day late (two-machine sync)

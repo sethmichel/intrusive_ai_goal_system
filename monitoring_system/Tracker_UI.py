@@ -21,7 +21,7 @@ its own process and can be closed any time):
   - friction window: the only way to end work mode. Shows today's and this session's work mode time as of
     opening, and its "End work mode" button unlocks after WORK_MODE_STOP_DELAY_SECONDS.
   - paused window (nobody at the computer), camera-problem countdown, and plain message popups.
-  - popups with buttons (show_choice) and a file picker (ask_open_file), for the library photo request and
+  - popups with buttons (show_choice) and a file picker (ask_open_file), for the photo check reminders and
     the "set your next subgoal" reminder (Accountability.py).
 
 Every other thread calls in through call(method, *args): it's queued and run on the Tk thread (Tk isn't
@@ -90,6 +90,7 @@ class TrackerUI:
         self._overlay_closed_at = None
         self._flash_on = False
         self._friction = None
+        self._friction_unlock_at = 0.0
         self._paused = None
         self._paused_text = None
         self._camera = None
@@ -224,11 +225,18 @@ class TrackerUI:
 
     # ── friction window ──
 
-    def show_friction(self, today_seconds, session_seconds, on_confirm):
+    def show_friction(self, today_seconds, session_seconds, on_confirm, delay_seconds=None):
+        """delay_seconds: how long until "End work mode" unlocks (default WORK_MODE_STOP_DELAY_SECONDS; 0 from
+        the paused window when nobody was at the computer). Asked for a shorter wait while one is already open:
+        that one is replaced."""
+        delay = WORK_MODE_STOP_DELAY_SECONDS if delay_seconds is None else delay_seconds
         if self._friction is not None:
-            self._friction.lift()
-            self._friction.focus_force()
-            return
+            if time.monotonic() + delay < self._friction_unlock_at:
+                self._close_friction()
+            else:
+                self._friction.lift()
+                self._friction.focus_force()
+                return
         win = self._friction = self._popup("End work mode?", on_close=self._close_friction)
         self._label(win, "End work mode?", size=16, bold=True)
         self._label(win, f"Today's work mode time: {format_duration(today_seconds)}", size=12)
@@ -240,7 +248,7 @@ class TrackerUI:
                             command=lambda: (self._close_friction(), on_confirm()))
         confirm.pack(side="left")
         tk.Button(buttons, text="Keep working", padx=12, pady=4, command=self._close_friction).pack(side="right")
-        unlock_at = time.monotonic() + WORK_MODE_STOP_DELAY_SECONDS
+        unlock_at = self._friction_unlock_at = time.monotonic() + delay
 
         def countdown():
             if self._friction is not win:
@@ -336,7 +344,7 @@ class TrackerUI:
         tk.Button(win, text="OK", padx=16, pady=4, command=win.destroy).pack(anchor="e", pady=(8, 0))
         self._show_centered(win)
 
-    # ── message with buttons (library photo requests, subgoal reminders) ──
+    # ── message with buttons (photo check reminders, subgoal reminders) ──
 
     def show_choice(self, key, title, text, actions):
         """A popup with one button per (label, callback) in actions; every button closes it first. Only one

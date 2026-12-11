@@ -4,7 +4,7 @@ The always-on piece: a tray app that starts at login, runs the monitoring
 tracker in the background, and opens the GUI (`gui/app.py`: long-term goals,
 monitoring data, work goals, friend reports) when you click its tray icon. Everything
 runs locally; the only outside services are Pushover (phone), Discord (the friend's
-report) and Claude (checking library photos and subgoal proof).
+report) and Claude (checking photo checks' photos and subgoal proof).
 
 ## setup
 

@@ -44,7 +44,7 @@ for keyboard and mouse activity and, when that stops, checks the webcam to see i
 away doesn't count.
 - Every day they must set a work goal of at least 3 hours of work mode time and then meet it. Every week (Sunday \
 to Saturday) needs at least one 5-hour work day.
-- Every week they must work from a public library at least once, proven by a photo of the library that an AI checks.
+- They have "photo checks": things they must prove on a schedule (every day, week or month) with a photo that an AI checks. The report only gives each check a number; don't guess what they are.
 - They have a long-term personal goal broken into subgoals with deadlines, each proven with an image an AI checks. \
 The report never says what the goal is; don't guess at it.
 - The program is built to be hard to quit: closing it is reported, and the only allowed way to stop it is a \

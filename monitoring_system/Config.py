@@ -53,13 +53,13 @@ DAILY_LOGS_DIR = os.path.join(DATA_DIR, "daily_activity_logs")
 SUMMARY_DIR = os.path.join(DATA_DIR, "monthly_summaries")
 # display names + categories for raw process names, applied only when the GUI reads summaries
 CATEGORIZING_ITEMS_PATH = os.path.join(DATA_DIR, "Categorizing_Items.json")
-# work mode state, session/segment logs, work goals, library days + free passes (Work_Mode.py, Work_Goals.py)
+# work mode state, session/segment logs, work goals + free passes (Work_Mode.py, Work_Goals.py)
 WORK_MODE_DIR = os.path.join(DATA_DIR, "work_mode")
 # violations waiting for the friend's 9 AM report, run records (kill detection), update windows
 # (Violations.py, Run_Guard.py, Update_Window.py)
 ACCOUNTABILITY_DIR = os.path.join(DATA_DIR, "accountability")
-# library photo submissions + a copy of every photo sent (Library.py)
-LIBRARY_DIR = os.path.join(DATA_DIR, "library")
+# photo checks with sync off, and (always, never synced) photos waiting for Claude (Photo_Checks.py, v1.8)
+PHOTO_CHECK_DIR = os.path.join(DATA_DIR, "photo_checks")
 # the one log file for the whole program (tray, tracker, GUI), at the repo root -- see App_Log.py
 LOG_PATH = (os.path.join(_DATA_OVERRIDE, "activity_tracker.log") if _DATA_OVERRIDE
             else os.path.join(REPO_DIR, "activity_tracker.log"))
@@ -84,7 +84,7 @@ DISCORD_INFO_PATH = os.path.join(SECRETS_DIR, "activity_tracker_discord_info_SEC
 # long-term goals and their subgoals: names, dates, everything (Long_Term_Goals.py). Goals are secret like API
 # keys: code and docs only ever say goal 1 / subgoal, never what they are about
 GOALS_SECRETS_PATH = os.path.join(SECRETS_DIR, "activity_tracker_goals_SECRETS.json")
-# the Claude API key (just the key on one line), used to check library photos and subgoal proof (Claude_Vision.py)
+# the Claude API key (just the key on one line), used to check photo checks' photos and subgoal proof (Claude_Vision.py)
 CLAUDE_API_KEY_PATH = os.path.join(SECRETS_DIR, "claude_api_key_SECRETS.txt")
 # where each machine's Google Drive folders are ({"<key>": "<folder>"}, more keys may be added), see Sync.py.
 # The Secrets folder isn't synced, so each machine needs its own copy
@@ -176,7 +176,7 @@ CAMERA_RECHECK_SECONDS = 30  # ...checking again this often, then work mode ends
 # ── work goals (Work_Goals.py): every day needs a goal, and every goal has to be met ──
 WORK_GOAL_MIN_HOURS = 3
 WORK_GOAL_MAX_HOURS = 16
-WORK_GOAL_DEADLINE_HOUR = 15  # today's goal (and today's library day) has to be set before 3:00 PM
+WORK_GOAL_DEADLINE_HOUR = 15  # today's goal has to be set before 3:00 PM
 # Weekly rules use calendar weeks, Sunday through Saturday (v1.7; v1.6 used rolling 7-day windows). A week is
 # judged once its Saturday is over. Only weeks starting on or after tracking_start are judged.
 WEEK_FIRST_WEEKDAY = 6  # Python's weekday() of the first day of the week: 6 = Sunday
@@ -211,22 +211,28 @@ NOT_GAMES = frozenset({
 POMODORO_PRESET_MINUTES = (50, 40, 30, 20)  # the Pomodoro screen's buttons (plus "custom")
 POMODORO_MAX_SECONDS = 12 * 3600
 
-# ── library visits (Library.py) ──
-LIBRARY_VISITS_PER_WEEK = 1  # approved library photos needed every week (Sun-Sat)
-# v1.7 treadmill (Treadmill.py), a trial: one photo of the treadmill's display a week (Sun-Sat) showing at least
-# this many minutes. Never a violation; switched on/off on its GUI screen (Settings.py, synced).
-TREADMILL_MIN_MINUTES = 15
-TREADMILL_DIR = os.path.join(DATA_DIR, "treadmill")
-LIBRARY_REQUEST_HOUR, LIBRARY_REQUEST_MINUTE = 9, 30  # on a library day the photo is asked for at 9:30 AM...
-LIBRARY_SUBMIT_HOURS = 4  # ...(or when the day is made a library day, if later) and is due this many hours after
-LIBRARY_REMINDER_MINUTES = 60  # a second reminder this long before it's due
+# ── photo checks (Photo_Checks.py, v1.8): things proven on a schedule with a photo Claude checks ──
+# Each check has its own name, schedule and prompt (all made on the GUI's Misc > Photo Checks screen, stored in the
+# sync folder). A period that ends without enough approved photos is a violation (except in beta).
+PHOTO_CHECK_BETA_DAYS = 14  # a check made "in beta" stays in beta this long: missing it isn't reported, edits are free
+PHOTO_CHECK_DELETE_AFTER_MONTHS = 1  # a check out of beta can only be deleted this long after it was made
+PHOTO_CHECK_MIN_CONFIDENCE = 65  # Claude has to pass a photo AND be at least this sure (0-100)
+PHOTO_CHECK_PROMPT_MIN_CHARS = 350  # a check's prompt for Claude: at least this long...
+PHOTO_CHECK_PROMPT_MAX_CHARS = 2000  # ...and at most this long
+PHOTO_CHECK_NAME_MAX_CHARS = 60
+# how far apart periods can be: every 1-14 days, 1-8 weeks (Sun-Sat), 1-2 months (1st to last day)
+PHOTO_CHECK_MAX_EVERY = {"day": 14, "week": 8, "month": 2}
+PHOTO_CHECK_MONTH_MAX_TIMES = 28  # photos per month, at most (on different days); more = "every day"
+# popups (and phone pushes) while a period still needs photos, when this many hours are left to send them
+PHOTO_CHECK_REMINDER_HOURS = (12, 6, 3, 1, 0.5)
+PHOTO_CHECK_FUTURE_SLACK_MINUTES = 10  # a photo "taken" this far in the future (phone vs PC clock) still counts
 
 # ── long-term goals (Long_Term_Goals.py) ──
 SUBGOAL_MAX_DAYS = 4  # a subgoal's due date is at most this many days after the day it's set
 NEXT_SUBGOAL_HOURS = 24  # after a subgoal is done, the next one has to be set within this long
 SUBGOAL_REMINDER_SECONDS = 3 * 3600  # while no subgoal is set, the tracker reminds you this often
 
-# ── Claude (Claude_Vision.py): checks library photos and subgoal proof images ──
+# ── Claude (Claude_Vision.py): checks photo checks' photos and prompts, and subgoal proof images ──
 CLAUDE_MODEL = "claude-sonnet-5-5"
 VISION_RETRY_SECONDS = 1800  # a photo that couldn't be checked (API down, offline) is retried this often
 # one photo check gives up after this long in all (its retries included), then it's "pending" and retried later.
@@ -248,6 +254,12 @@ AI_ADDITION_ENABLED = True
 AI_ADDITION_MODEL = "claude-haiku-5-5"
 AI_ADDITION_ASK_MINUTES_BEFORE = 10
 ACCOUNTABILITY_CHECK_SECONDS = 60  # deadlines, finished days and the 9 AM report are checked this often
+# v1.8: the PC wakes itself from sleep for the report and stays awake until it's out (Report_Wake.py). The wake is
+# a scheduled task from `computer_app/install_startup.ps1 -WakeForReport` (its -WakeTime defaults to 8:47, this
+# many minutes before DIGEST_HOUR: keep the two in step). After the wake the startup wait
+# (REPORT_STARTUP_WAIT_SECONDS) still runs first, so it's judging by 8:52.
+REPORT_WAKE_MINUTES_BEFORE = 13
+REPORT_STAY_AWAKE_MAX_MINUTES = 30  # stops holding the PC awake this long after DIGEST_HOUR even if sending keeps failing
 
 # ── kill detection (Run_Guard.py, Event_Log.py) ──
 # The tracker stopping outside an update window is a violation, unless it crashed or the PC went down with it

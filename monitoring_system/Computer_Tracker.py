@@ -51,8 +51,8 @@ list always; work mode's allow list while work mode enforces it), work mode lear
 v1.6 accountability: at start, Run_Guard judges how the last run ended (killed outside an update window = a
 violation) and keeps this run's record + heartbeat; a crash or Ctrl+C is written to it before exiting. Every
 poll, Accountability.poll() picks up update window requests; at start, after midnight and every
-ACCOUNTABILITY_CHECK_SECONDS, Accountability.run() judges finished days and deadlines (work goals, library,
-long-term goal), shows the library / subgoal popups, and sends the friend's 9 AM report (background thread).
+ACCOUNTABILITY_CHECK_SECONDS, Accountability.run() judges finished days and deadlines (work goals, photo checks,
+long-term goal), shows the photo check / subgoal popups, and sends the friend's 9 AM report (background thread).
 Two-machine sync (Sync.py): at start, the first time sync is on, this machine's data is copied into the sync
 folder; a start or a wake-up from sleep begins the startup wait before this machine judges or sends anything.
 
@@ -206,6 +206,9 @@ def main():
                 games.on_suspend_gap(end_time, now)
                 guard.on_resume()
                 Sync.mark_started(now)  # Drive needs a moment to catch up after sleep, like after a start
+                # an accountability run right away: if the PC woke itself up for the friend's report, it has to
+                # ask Windows to stay awake within ~2 minutes (Report_Wake.py)
+                last_goal_check = time.monotonic() - ACCOUNTABILITY_CHECK_SECONDS
             last_poll_time = now
 
             # ── midnight rollover ──

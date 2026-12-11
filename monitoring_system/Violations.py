@@ -13,9 +13,9 @@ from Push_Notifier import notify_long, send_long_push
 violations and the friend's daily report.
 
 A violation is anything the friend gets told about: a missed or unset work goal, no 5-hour work day in a
-week, a missed library photo or too few library visits, an overdue subgoal or no next subgoal set in time,
-the tracker being shut off outside an update window, and opening an update window. The modules that judge
-those (Work_Goals, Library, Long_Term_Goals, Run_Guard, Update_Window) call record().
+week, a missed photo check period or a costly change to a check (v1.8), an overdue subgoal or no next subgoal
+set in time, the tracker being shut off outside an update window, and opening an update window. The modules
+that judge those (Work_Goals, Photo_Checks, Long_Term_Goals, Run_Guard, Update_Window) call record().
 
 When a violation is recorded:
   - it's pushed to your phone right away (Pushover), with the same line the friend will see
@@ -32,12 +32,12 @@ fails to send (offline, Discord down) is retried every DIGEST_RETRY_SECONDS; the
 phone at most once a day. A sent report is pushed to your phone too, word for word, so a message never goes
 to your friend without you seeing it. (A push failing never stops the Discord message.)
 
-Free pass: a work goal or library-day violation for a day you used your free pass on is dropped
-("excused") instead of being sent; the pass can only be used on the day itself, so by the report it's final.
+Free pass: a work goal violation for a day you used your free pass on is dropped ("excused") instead of being
+sent; the pass can only be used on the day itself, so by the report it's final. It never excuses photo checks.
 
-The last check before sending: every work goal and library violation in the report is checked again against
-the newest data (Work_Goals.recheck, Library.recheck). If it doesn't hold anymore (the other machine's work
-time or library photo arrived late), it's taken out ("withdrawn", for good) and the phone gets a note; your
+The last check before sending: every work goal and photo check period violation in the report is checked again
+against the newest data (Work_Goals.recheck, Photo_Checks.recheck). If it doesn't hold anymore (the other
+machine's work time or approved photo arrived late), it's taken out ("withdrawn", for good) and the phone gets a note; your
 friend never sees it. Nothing waits for that: it's only a recheck of what's already there.
 
 Days are judged from `tracking_start` on: the first full day after v1.6 first ran (install day may already
@@ -60,7 +60,8 @@ LOCAL_PATH = os.path.join(ACCOUNTABILITY_DIR, "violations.json")
 PATH = Sync.own_path(Sync.VIOLATIONS, LOCAL_PATH)
 
 WORK = "work"
-LIBRARY = "library"
+LIBRARY = "library"  # v1.6-v1.7 library visits (replaced by photo checks in v1.8); kept so old violations show
+PHOTO_CHECK = "photo_check"  # v1.8 (Photo_Checks.py): a missed period, or changing / deleting / re-adding a check
 GOAL = "goal"
 APP_CLOSED = "app"
 UPDATE_WINDOW = "update"
@@ -70,6 +71,8 @@ WENT_SILENT = "went_silent"  # the other machine hasn't checked in for a week (S
 # report order; each section's intro is your own words from the Discord info file, or the default
 SECTIONS = (
     (WORK, "failed_workgoal_message", "Work goals:"),
+    (PHOTO_CHECK, "photo_check_message", "Photo checks (things I have to prove with a photo an AI checks; "
+                                         "each one only goes by its number here):"),
     (LIBRARY, "library_message", "Library visits:"),
     (GOAL, "failed_subgoal_message", "Long-term goal:"),
     (APP_CLOSED, "app_exited_out_message", "The activity tracker was shut off:"),
@@ -273,13 +276,16 @@ def build_report(violations, now):
 
 def preview_report(now):
     """The report as it would go out at the next DIGEST_HOUR:00 (every waiting violation due by then, minus free-pass
-    days; no rechecks), or None if there's nothing in it. For Claude's addition (AI_Addition.py)."""
+    days; no rechecks, but photo check texts are rewritten as they'd be sent now), or None if there's nothing in it.
+    For Claude's addition (AI_Addition.py)."""
     from Work_Goals import free_pass_days  # here: Work_Goals imports this module
     report_at = report_time_after(now)
     passes = {d.isoformat() for d in free_pass_days()}
     due = [v for v in merged_state().get("violations", [])
            if v.get("status") == WAITING and (_parse(v.get("due_at")) or now) <= report_at
            and not (v.get("excusable_by_pass") and v.get("day") in passes)]
+    # photo check texts as they'd go out now: whether a check's name is shown can change after it was recorded
+    due = [dict(v, text=_recheck(v, now) or v.get("text")) if v.get("section") == PHOTO_CHECK else v for v in due]
     return build_report(due, report_at) if due else None
 
 
@@ -308,8 +314,8 @@ def _recheck(violation, now):
     try:
         if violation.get("section") == WORK:
             from Work_Goals import recheck  # here: Work_Goals imports this module
-        elif violation.get("section") == LIBRARY:
-            from Library import recheck
+        elif violation.get("section") == PHOTO_CHECK:
+            from Photo_Checks import recheck  # here: Photo_Checks imports this module
         else:
             return violation.get("text")
         return recheck(violation, now)

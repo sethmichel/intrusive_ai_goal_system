@@ -30,6 +30,7 @@ PRELUDE = textwrap.dedent("""
     class Verdict:
         def __init__(self, approved, reason="looks right"):
             self.approved, self.reason = approved, reason
+            self.fields = {{"confidence": 90}}
     def make_photo(path, taken):
         from PIL import Image
         image = Image.new("RGB", (64, 48), (120, 110, 100))
@@ -147,18 +148,12 @@ def test_migration():
     pc_data = w.data("pc")
     os.makedirs(os.path.join(pc_data, "work_mode"))
     os.makedirs(os.path.join(pc_data, "accountability"))
-    os.makedirs(os.path.join(pc_data, "library", "photos"))
     with open(os.path.join(pc_data, "work_mode", "work_mode_time.csv"), "w") as f:
         f.write("date,start,end,seconds,session\n2026-12-01,2026-12-01T09:00:00,2026-12-01T10:00:00,3600.0,s\n")
     with open(os.path.join(pc_data, "work_mode", "work_goals.json"), "w") as f:
         json.dump({"2026-12-01": {"seconds": 10800, "set_at": "2026-11-30T20:00:00"}}, f)
     with open(os.path.join(pc_data, "accountability", "violations.json"), "w") as f:
         json.dump({"tracking_start": "2026-11-20", "violations": [{"key": "old", "status": "sent", "text": "x"}]}, f)
-    with open(os.path.join(pc_data, "library", "library_log.json"), "w") as f:
-        json.dump({"submissions": [{"id": "a", "day": "2026-12-01", "status": "approved", "photo": "p.jpg",
-                                    "submitted_at": "2026-12-01T10:00:00"}]}, f)
-    with open(os.path.join(pc_data, "library", "photos", "p.jpg"), "wb") as f:
-        f.write(b"photo")
     goals = os.path.join(w.secrets("pc"), "activity_tracker_goals_SECRETS.json")
     with open(goals) as f:
         raw = json.load(f)
@@ -171,23 +166,21 @@ def test_migration():
         json.dump({"tracking_start": "2026-01-01", "violations": [{"key": "laptop-test", "status": "waiting"}]}, f)
 
     code = """
-        import Sync, Work_Goals, Work_Mode, Violations, Library, Long_Term_Goals
+        import Sync, Work_Goals, Work_Mode, Violations, Long_Term_Goals
         first = Sync.migrate()
         again = Sync.migrate()
         goal = Long_Term_Goals.load_goal()
         out(first=first, again=again, worked=Work_Mode.worked_seconds_by_day().get(date(2026, 12, 1)),
             goal=Work_Goals.load_goals().get(date(2026, 12, 1)), start=str(Violations.tracking_start()),
-            keys=[v["key"] for v in Violations.recent()], approved=sorted(map(str, Library.approved_days())),
+            keys=[v["key"] for v in Violations.recent()],
             current=goal["current"]["number"] if goal and goal["current"] else None,
             own=sorted(os.listdir(Sync.OWN_DIR)))
     """
     r = w.run("pc", code)
     check("the PC copies its data in once", r["first"] and not r["again"], r)
     check("the copied data is what's read now", r["worked"] == 3600.0 and r["goal"] == 10800
-          and r["start"] == "2026-11-20" and r["keys"] == ["old"] and r["approved"] == ["2026-12-01"]
-          and r["current"] == 1, r)
-    check("photos and subgoals are in the PC's sync folder",
-          {"library_photos", "goals_SECRETS.json", "migration.json"} <= set(r["own"]), r["own"])
+          and r["start"] == "2026-11-20" and r["keys"] == ["old"] and r["current"] == 1, r)
+    check("subgoals are in the PC's sync folder", {"goals_SECRETS.json", "migration.json"} <= set(r["own"]), r["own"])
     check("the originals are still there", os.path.exists(os.path.join(pc_data, "work_mode", "work_goals.json")))
     with open(os.path.join(w.sync, "pc", "work_goals.json"), "w") as f:
         json.dump({"2026-12-01": {"seconds": 14400, "set_at": "2026-11-30T21:00:00"}}, f)
@@ -246,14 +239,13 @@ def test_work_time():
 
 
 def test_goals_rules():
-    print("daily goal, library day, free pass: rules checked on both machines' data")
+    print("daily goal, free pass: rules checked on both machines' data")
     w = World("goals")
     w.run("pc", """
         import Sync, Work_Goals
         Sync.migrate()
         Work_Goals.set_goal(date(2026, 12, 6), 4, datetime(2026, 12, 6, 9, 0))
         Work_Goals.set_goal(date(2026, 12, 7), 4, datetime(2026, 12, 6, 20, 0))
-        Work_Goals.set_library_day(date(2026, 12, 7), True, datetime(2026, 12, 6, 20, 0))
         Work_Goals.use_free_pass(datetime(2026, 12, 6, 9, 5))
         out()
     """)
@@ -268,28 +260,18 @@ def test_goals_rules():
             except ValueError as e:
                 errors[name] = str(e)
         Work_Goals.set_goal(date(2026, 12, 7), 5, datetime(2026, 12, 6, 21, 0))
-        Work_Goals.set_library_day(date(2026, 12, 7), False, datetime(2026, 12, 6, 21, 0))
-        Work_Goals.set_library_day(date(2026, 12, 6), True, datetime(2026, 12, 6, 10, 0))
         out(errors=errors)
     """)
     check("the laptop can't set a different goal for a day the PC already set", r["errors"]["today_goal"] is not None, r)
     check("the laptop can't use a second free pass", r["errors"]["pass"] is not None, r)
     r = w.run("pc", """
         import Work_Goals
-        goals, days = Work_Goals.load_goals(), Work_Goals.library_days()
-        try:
-            Work_Goals.set_library_day(date(2026, 12, 6), False, datetime(2026, 12, 6, 12)); undo = "allowed"
-        except ValueError:
-            undo = "refused"
+        goals = Work_Goals.load_goals()
         out(today=goals.get(date(2026, 12, 6)), tomorrow=goals.get(date(2026, 12, 7)),
-            lib_today=date(2026, 12, 6) in days, lib_tomorrow=date(2026, 12, 7) in days, undo=undo,
             passes=sorted(map(str, Work_Goals.free_pass_days())))
     """)
     check("today's goal: the first one set stays", r["today"] == 4 * 3600, r)
     check("tomorrow's goal: the latest change counts (laptop 5h after PC 4h)", r["tomorrow"] == 5 * 3600, r)
-    check("tomorrow's library day: the laptop switched it off after the PC switched it on", not r["lib_tomorrow"], r)
-    check("today's library day from the laptop counts on the PC, and the PC can't undo it",
-          r["lib_today"] and r["undo"] == "refused", r)
     check("the PC's free pass", r["passes"] == ["2026-12-06"], r)
     # both used one while offline, 3 days apart: the earliest counts
     with open(os.path.join(w.sync, "laptop", "free_passes.json"), "w") as f:
@@ -298,51 +280,48 @@ def test_goals_rules():
     check("two passes too close together: the later one is ignored", r["passes"] == ["2026-12-06"], r)
 
 
-def test_library():
-    print("library: a photo on one machine counts on the other")
-    w = World("library")
-    today = __import__("datetime").date.today().isoformat()
-    w.run("pc", f"""
-        import Sync, Work_Goals, Violations
+def test_photo_checks():
+    print("photo checks: made on one machine, proven on the other")
+    w = World("photo_checks")
+    prompt = "Pass the photo only when it clearly shows an example place, inside or outside. " * 6
+    r = w.run("laptop", f"""
+        import Sync, Photo_Checks
+        Sync.migrate()
+        folder = os.environ["ACTIVITY_TRACKER_DATA_DIR"]
+        good, bad = os.path.join(folder, "good.jpg"), os.path.join(folder, "bad.jpg")
+        make_photo(good, datetime(2026, 12, 9, 9))
+        make_photo(bad, datetime(2026, 12, 9, 10))
+        cid = Photo_Checks.create_check("Example place", {{"unit": "day", "every": 1, "times": 1}}, False, {prompt!r},
+                                        good, bad, datetime(2026, 12, 10, 8))
+        photo = os.path.join(folder, "p.jpg")
+        make_photo(photo, datetime(2026, 12, 10, 9, 50))
+        status, _ = Photo_Checks.submit_photo(cid, photo, datetime(2026, 12, 10, 10), check_fn=lambda *a: Verdict(True))
+        # the next day's photo waits for Claude: only the laptop may retry it
+        from Claude_Vision import VisionError
+        def offline(*a): raise VisionError("offline", temporary=True)
+        make_photo(photo, datetime(2026, 12, 11, 9, 50))
+        later, _ = Photo_Checks.submit_photo(cid, photo, datetime(2026, 12, 11, 10), check_fn=offline)
+        out(cid=cid, status=status, later=later, samples=sorted(os.listdir(Photo_Checks.SAMPLES_DIR)))
+    """)
+    check("the laptop's check is made, its photo approved, the next one pending",
+          r["status"] == "approved" and r["later"] == "pending" and len(r["samples"]) == 2, r)
+    cid = r["cid"]
+    r = w.run("pc", f"""
+        import Sync, Photo_Checks, Violations
         from Json_Files import write_json
         Sync.migrate()
-        today = date.fromisoformat({today!r})
-        write_json(Violations.PATH, {{"tracking_start": (today - timedelta(days=3)).isoformat(), "violations": []}})
-        Work_Goals.set_library_day(today, True, datetime.combine(today, dtime(8)))
-        # yesterday was a library day with no photo anywhere (the control)
-        Work_Goals._update_own_entry(today - timedelta(days=1), {{"library": True,
-            "library_set_at": datetime.combine(today - timedelta(days=2), dtime(20)).isoformat(),
-            "library_changed_at": datetime.combine(today - timedelta(days=2), dtime(20)).isoformat()}})
-        out()
-    """)
-    r = w.run("laptop", f"""
-        import Sync, Library
-        Sync.migrate()
-        today = date.fromisoformat({today!r})
-        photo = os.path.join(os.environ["ACTIVITY_TRACKER_DATA_DIR"], "lib.jpg")
-        make_photo(photo, datetime.combine(today, dtime(9, 50)))
-        status, _ = Library.submit_photo(photo, now=datetime.combine(today, dtime(10)), check=lambda p: Verdict(True))
-        # a second one that's waiting for Claude: only the laptop may retry it
-        make_photo(photo, datetime.combine(today, dtime(9, 55)))
-        from Claude_Vision import VisionError
-        def offline(p): raise VisionError("offline", temporary=True)
-        Library.submit_photo(photo, now=datetime.combine(today, dtime(10, 5)), check=offline)
-        out(status=status, photos=len(os.listdir(Library.PHOTOS_DIR)))
-    """)
-    check("the laptop's photo is approved and saved in its sync folder", r["status"] == "approved" and r["photos"] == 2, r)
-    r = w.run("pc", f"""
-        import Library, Violations
-        today = date.fromisoformat({today!r})
+        write_json(Violations.PATH, {{"tracking_start": "2026-12-01", "violations": []}})
+        check = Photo_Checks.find_check({cid!r})
         calls = []
-        Library.judge(datetime.combine(today, dtime(14)))
-        retried = Library.retry_pending(datetime.combine(today, dtime(18)), check=lambda p: calls.append(p) or Verdict(True))
-        plan = Library.today_plan(datetime.combine(today, dtime(14)))
-        out(approved=plan["approved_at"] is not None, today_violation=Violations.has(f"library-day-{{today}}"),
-            yesterday_violation=Violations.has(f"library-day-{{today - timedelta(days=1)}}"), retried=len(calls))
+        Photo_Checks.judge(datetime(2026, 12, 13, 0, 10))
+        retried = Photo_Checks.retry_pending(datetime(2026, 12, 13, 9), check_fn=lambda *a: calls.append(a) or Verdict(True))
+        sample = Photo_Checks.sample_path(check["good_sample"])
+        out(found=check is not None and check["label"] == "#1", sample=os.path.isfile(sample),
+            keys=sorted(v["key"] for v in Violations.recent()), retried=len(calls))
     """)
-    check("the PC sees the laptop's approved photo for today's library day", r["approved"], r)
-    check("the PC's judge doesn't record today's library day", not r["today_violation"], r)
-    check("...but does record yesterday's (no photo anywhere)", r["yesterday_violation"], r)
+    check("the PC sees the laptop's check and its example photos", r["found"] and r["sample"], r)
+    check("the PC records only 12/12 (12/10 approved, 12/11 waiting for Claude on the laptop)",
+          r["keys"] == [f"photo-check-{cid}-2026-12-12-2026-12-12"], r)
     check("the PC never retries the laptop's pending photo", r["retried"] == 0, r)
 
 
@@ -645,22 +624,24 @@ def test_bad_peer_files():
         out()
     """)
     r = w.run("pc", """
-        import Sync, Violations, Work_Goals, Library, Long_Term_Goals, Work_Mode
+        import Sync, Violations, Work_Goals, Photo_Checks, Long_Term_Goals, Work_Mode
         first = [v["key"] for v in Violations.recent()]
-        for name in (Sync.VIOLATIONS, Sync.STATUS, Sync.WORK_GOALS, Sync.FREE_PASSES, Sync.LIBRARY_LOG, Sync.GOALS):
+        for name in (Sync.VIOLATIONS, Sync.STATUS, Sync.WORK_GOALS, Sync.FREE_PASSES, Sync.PHOTO_CHECKS,
+                     Sync.PHOTO_CHECK_SUBMISSIONS, Sync.GOALS):
             with open(Sync.path_for("laptop", name), "w") as f:
                 f.write('{"violations": [{"key": "lap')   # half-downloaded
         with open(Sync.path_for("laptop", Sync.TIME_LOG), "wb") as f:
             f.write(b"\\xff\\xfe garbage")
         kept = [v["key"] for v in Violations.recent()]
-        Work_Goals.load_plans(); Work_Goals.free_pass_days(); Library.submissions(); Long_Term_Goals.load_goal()
+        Work_Goals.load_plans(); Work_Goals.free_pass_days(); Photo_Checks.submissions(); Photo_Checks.load_checks()
+        Long_Term_Goals.load_goal()
         Work_Mode.worked_seconds_by_day(); Sync.is_lead(datetime.now())
         out(first=first, kept=kept)
     """)
     check("a half-written file keeps the last good version (in the same run)", r["first"] == r["kept"] == ["laptop-1"], r)
     r = w.run("pc", """
-        import Sync, Violations, Work_Goals, Library, Long_Term_Goals, Work_Mode
-        out(keys=[v["key"] for v in Violations.recent()], goal=Long_Term_Goals.load_goal() is not None,
+        import Sync, Violations, Work_Goals, Photo_Checks, Long_Term_Goals, Work_Mode
+        out(checks=len(Photo_Checks.load_checks()), keys=[v["key"] for v in Violations.recent()], goal=Long_Term_Goals.load_goal() is not None,
             worked=Work_Mode.worked_seconds_by_day(), lead=Sync.is_lead(datetime.now()))
     """)
     check("a fresh start with broken files: treated as empty, nothing crashes", r["keys"] == [] and r["goal"]
@@ -669,7 +650,7 @@ def test_bad_peer_files():
 
 def main():
     shutil.rmtree(SCRATCH, ignore_errors=True)
-    tests = [test_sync_off, test_locations_file, test_migration, test_work_time, test_goals_rules, test_library,
+    tests = [test_sync_off, test_locations_file, test_migration, test_work_time, test_goals_rules, test_photo_checks,
              test_subgoals, test_violations_and_report, test_lead_and_wait, test_last_check, test_synced_late,
              test_went_silent, test_bad_peer_files]
     only = sys.argv[1:]

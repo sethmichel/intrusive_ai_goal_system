@@ -2,7 +2,7 @@ pystray>=0.19
 Pillow>=10.0
 # work mode camera check (monitoring_system/Camera.py); brings numpy
 opencv-python>=4.8
-# Claude checks of library photos and subgoal proof (monitoring_system/Claude_Vision.py)
+# Claude checks of photo checks' photos and subgoal proof (monitoring_system/Claude_Vision.py)
 anthropic>=0.102
 # only for build_exe.py (ActivityTracker.exe)
 pyinstaller>=6.0
