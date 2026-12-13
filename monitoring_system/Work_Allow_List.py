@@ -18,7 +18,8 @@ repo at Config.WORK_ALLOW_LIST_PATH (personal, like the blocked-content file). F
         "Apps":              {"code.exe": "<anything, e.g. where it was seen>", ...},
         "Websites":          {"docs.google.com": "", "linkedin.com/learning": "", "pdf file": "", ...},
         "YouTube Videos":    {"<video id or a youtube URL>": "<note>", ...},
-        "YouTube Playlists": {"<playlist id or a youtube URL>": "<note>", ...}
+        "YouTube Playlists": {"<playlist id or a youtube URL>": "<note>", ...},
+        "Reddit Communities": {"<community, e.g. examplesub, r/examplesub or its URL>": "<note>", ...}
     }
 
 Keys are what matter; values are free-text notes for you. Lists instead of objects work too.
@@ -30,6 +31,11 @@ Keys are what matter; values are free-text notes for you. Lists instead of objec
   - YouTube Videos / Playlists: a video is allowed by its id (the v=... part, or a youtu.be link); a
     playlist allows its page and any video played from it (the list=... part). Whole channels can't be
     allowed: their videos' URLs don't say which channel they're from.
+  - Reddit Communities (v1.8): allows one subreddit and everything under it (its feed, posts, comments, wiki:
+    reddit.com/r/<community>/...), on any reddit.com subdomain (old.reddit.com too); the rest of Reddit stays
+    blocked. The same as a Websites entry "reddit.com/r/<community>", which works too. Links that don't name
+    the community (reddit.com/comments/<id>, redd.it/<id>) are redirected by Reddit to the full address before
+    the page loads, which is what gets checked. Images opened on their own (i.redd.it) aren't allowed.
 The blocked-content list always wins: anything on it stays blocked even if it's on this list too.
 
 Work mode reads this once, when it starts (load_allow_list(), kept in its saved state as a snapshot),
@@ -42,7 +48,9 @@ APPS_KEY = "Apps"
 WEBSITES_KEY = "Websites"
 YOUTUBE_VIDEOS_KEY = "YouTube Videos"
 YOUTUBE_PLAYLISTS_KEY = "YouTube Playlists"
-ALL_KEYS = (APPS_KEY, WEBSITES_KEY, YOUTUBE_VIDEOS_KEY, YOUTUBE_PLAYLISTS_KEY)
+REDDIT_KEY = "Reddit Communities"
+ALL_KEYS = (APPS_KEY, WEBSITES_KEY, YOUTUBE_VIDEOS_KEY, YOUTUBE_PLAYLISTS_KEY, REDDIT_KEY)
+REDDIT_HOST = "reddit.com"
 
 YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
 PDF_ENTRY = "pdf file"  # the Websites entry that allows every PDF, local (file://) or on the web
@@ -97,6 +105,24 @@ def _normalize_site(entry):
     return host, path
 
 
+def reddit_community(entry):
+    """'examplesub', 'r/examplesub', '/r/ExampleSub/' or 'https://www.reddit.com/r/examplesub/comments/...' ->
+    'examplesub' (lowercase); None if it doesn't name one."""
+    entry = entry.strip().lower()
+    if "://" in entry:
+        entry = entry.split("://", 1)[1]
+    entry = entry.split("?", 1)[0].split("#", 1)[0]
+    parts = [p for p in entry.split("/") if p]
+    if parts and (parts[0] == REDDIT_HOST or parts[0].endswith("." + REDDIT_HOST)):
+        parts = parts[1:]
+    if parts and parts[0] == "r":
+        parts = parts[1:]  # r/<community>/anything...
+    elif len(parts) != 1:
+        return None  # e.g. reddit.com/user/someone
+    name = parts[0] if parts else ""
+    return name if name and all(c.isalnum() or c == "_" for c in name) else None
+
+
 def _normalize_youtube(entry, want_playlist):
     entry = entry.strip()
     if "/" in entry or "?" in entry or "." in entry:
@@ -111,14 +137,16 @@ class AllowList:
     def __init__(self, raw=None):
         self.raw = raw if isinstance(raw, dict) else {}
         self.apps = frozenset(name.strip().lower() for name in _entries(self.raw, APPS_KEY))
-        self.sites = tuple({_normalize_site(e) for e in _entries(self.raw, WEBSITES_KEY)})
+        communities = {c for c in (reddit_community(e) for e in _entries(self.raw, REDDIT_KEY)) if c}
+        self.sites = tuple({_normalize_site(e) for e in _entries(self.raw, WEBSITES_KEY)}
+                           | {(REDDIT_HOST, f"/r/{c}") for c in communities})
         self.videos = frozenset(v for v in (_normalize_youtube(e, False)
                                             for e in _entries(self.raw, YOUTUBE_VIDEOS_KEY)) if v)
         self.playlists = frozenset(p for p in (_normalize_youtube(e, True)
                                                for e in _entries(self.raw, YOUTUBE_PLAYLISTS_KEY)) if p)
 
     def is_empty(self):
-        return not (self.apps or self.sites or self.videos or self.playlists)
+        return not (self.apps or self.sites or self.videos or self.playlists)  # communities are in self.sites
 
     def allows_app(self, process_name):
         return bool(process_name) and process_name.lower() in self.apps

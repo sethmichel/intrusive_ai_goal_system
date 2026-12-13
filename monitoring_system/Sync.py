@@ -87,10 +87,12 @@ MIGRATION = "migration.json"
 GAME_TIME = "game_time.csv"  # v1.7: time a game was in front (Games.py)
 GAMES_LIST = "games_list.json"  # v1.7: every app known to be a game, merged as a union (Games.py)
 SETTINGS = "settings.json"  # v1.7: toggles both machines share, latest change wins (Settings.py)
+YOUTUBE_TIME = "youtube_time.csv"  # v1.8: YouTube in front before the freedom cutoff (YouTube.py)
 # v1.8 photo checks (Photo_Checks.py): names, prompts and example photos are personal, hence _SECRETS
 PHOTO_CHECKS = "photo_checks_SECRETS.json"
 PHOTO_CHECK_SUBMISSIONS = "photo_check_submissions_SECRETS.json"
 PHOTO_CHECK_SAMPLES = "photo_check_samples_SECRETS"
+ALARM = "alarm.json"  # v1.8: which check the wake-up alarm is linked to, and every alarm time (Alarm_Times.py)
 STATUS_DAYS_KEPT = 120
 
 

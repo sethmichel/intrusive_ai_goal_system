@@ -23,6 +23,8 @@ SYNC_LOCATION_KEY = "activity_tracker_sync_file_laptop" if IS_LAPTOP else "activ
 # the first start with sync on copies this machine's existing local data into the sync folder. Only the PC's
 # data is real; the laptop's local files were test runs, so they're never put in the shared pool
 SYNC_MIGRATE_LOCAL_DATA = not IS_LAPTOP
+# the wake-up alarm (Alarm.py, v1.8) wakes this machine from sleep and puts it back: the PC only
+ALARM_WAKES_THIS_MACHINE = not IS_LAPTOP
 
 # ── server ──
 SERVER_HOST = "127.0.0.1"
@@ -68,7 +70,7 @@ YUNET_MODEL_PATH = os.path.join(BASE_DIR, "models", "face_detection_yunet_2023ma
 
 # ── secrets (outside the repo, never copied into it) ──
 # Every personal/secret file lives in one folder outside the repo, two levels up from it:
-# <repo>/../../Secrets (the repo is Documents/Work code/activity_tracker, so Documents/Secrets).
+# <repo>/../../Secrets (the repo is Documents/work_code/activity_tracker, so Documents/Secrets).
 # ACTIVITY_TRACKER_SECRETS_DIR overrides it (testing with fake files, or another machine's layout).
 # Every file in it ends in _SECRETS.
 SECRETS_DIR = (os.environ.get("ACTIVITY_TRACKER_SECRETS_DIR")
@@ -184,14 +186,25 @@ LONG_WORK_DAY_HOURS = 5  # every week (Sun-Sat) needs at least one day with this
 FREE_PASS_COOLDOWN_WEEKS = 2  # one free day pass; after using it, it's back on the Sunday 2 weeks after that week's Sunday
 DAY_JUDGE_DELAY_SECONDS = 300  # a finished day is judged this long after midnight (work mode's midnight save first)
 
+# ── the freedom cutoff (v1.8) ──
+# Before this hour every day: games are blocked (Games.py) and YouTube is limited (YouTube.py). Change it here only.
+FREE_TIME_FROM_HOUR = 14  # 2:00 PM
+
+# ── YouTube before the freedom cutoff (YouTube.py, v1.8): not a violation -- YouTube is simply blocked ──
+# Outside work mode only (work mode has its own rules). Both machines' time together. YouTube = youtube.com and its
+# subdomains and youtu.be, except YOUTUBE_NOT_COUNTED_HOSTS and the videos/playlists on the work mode allow list.
+YOUTUBE_MORNING_MINUTES = 15  # YouTube allowed a day before FREE_TIME_FROM_HOUR; then blocked until it
+YOUTUBE_WARNING_MINUTES = 2  # a popup this long before it's used up
+YOUTUBE_NOT_COUNTED_HOSTS = ("music.youtube.com",)
+YOUTUBE_TIME_SAVE_SECONDS = 30  # YouTube time still running is written to youtube_time.csv this often
+
 # ── video games (Games.py, v1.7): not violations -- games are simply blocked ──
 # A game = an app run from a Steam library (...\steamapps\common\...), or one in the games list (games_list.json in
 # the sync folder; every app put in the "Games" category on the monitoring screen is added to it, and never taken
 # out again). Only the game in front counts. Times are both machines' together.
 GAMES_CATEGORY = "Games"  # the category in Categorizing_Items.json whose apps are added to the games list
-GAMES_ALLOWED_FROM_HOUR = 14  # every game is blocked from midnight until 2:00 PM, every day
-GAME_DAILY_LIMIT_HOURS = 2  # then blocked until midnight (and then the 2 PM rule)
-GAME_DAILY_WARN_HOURS = 1.5  # a popup at this much game time today...
+GAME_DAILY_LIMIT_HOURS = 2.5  # then blocked until midnight (and then the 2 PM rule)
+GAME_DAILY_WARN_HOURS = 2  # a popup at this much game time today...
 GAME_DAILY_WARN_EVERY_MINUTES = 10  # ...and again this often until the limit
 GAME_WEEKLY_LIMIT_HOURS = 20  # per week (Sun-Sat); then blocked until the week is over
 GAME_WEEKLY_WARN_HOURS = 15
@@ -223,9 +236,27 @@ PHOTO_CHECK_NAME_MAX_CHARS = 60
 # how far apart periods can be: every 1-14 days, 1-8 weeks (Sun-Sat), 1-2 months (1st to last day)
 PHOTO_CHECK_MAX_EVERY = {"day": 14, "week": 8, "month": 2}
 PHOTO_CHECK_MONTH_MAX_TIMES = 28  # photos per month, at most (on different days); more = "every day"
-# popups (and phone pushes) while a period still needs photos, when this many hours are left to send them
-PHOTO_CHECK_REMINDER_HOURS = (12, 6, 3, 1, 0.5)
+# reminder popups (and phone pushes) this many hours before a check's next photo is due (v1.8 step c: 2 hours before, and a day before
+# when the photo can be taken on more than one day; a mark longer than the time there is to take it is skipped)
+PHOTO_CHECK_REMINDER_HOURS = (24, 2)
 PHOTO_CHECK_FUTURE_SLACK_MINUTES = 10  # a photo "taken" this far in the future (phone vs PC clock) still counts
+
+# ── wake-up alarm (Alarm.py, v1.8 step h): one "every day" photo check linked to a daily alarm time ──
+# The bot asks YOU (never the friend) on Discord for tomorrow's alarm; the linked check's photo has to be DMed to the
+# bot between the alarm and ALARM_PROOF_MINUTES after it. The tracker doesn't ring: your phone does that.
+ALARM_PROOF_MINUTES = 10  # time to send the photo after the alarm; later = a violation
+ALARM_PROCESS_MINUTES = 2  # the PC stays awake this much longer, for the bot to finish
+ALARM_WAKE_MINUTES_BEFORE = 3  # the PC wakes itself this long before the alarm
+ALARM_EARLIEST_HOUR = 4  # alarms are 4:00 AM or later (an alarm at 12:05 AM could be "proven" before going to bed)...
+ALARM_LATEST_HOUR = 10  # ...and before 10:00 AM
+ALARM_ASK_HOUR = 19  # the bot starts asking for tomorrow's alarm at 7 PM (waking the PC if it's asleep)...
+ALARM_ASK_EVERY_MINUTES = 30  # ...again this often until you answer, or midnight (then the last alarm time stays)
+ALARM_ASK_STAY_AWAKE_MINUTES = 10  # how long the PC stays awake at ALARM_ASK_HOUR
+ALARM_LAST_CHECK = (23, 50)  # no answer yet: the PC wakes again at 11:50 PM to look for one...
+ALARM_LAST_CHECK_STAY_AWAKE_MINUTES = 5  # ...for this long
+ALARM_IDLE_POLL_SECONDS = 600  # outside those times your DMs are read this often (an early answer still counts)
+ALARM_OPT_OUT_AFTER_MONTHS = 1  # it can be turned off this long after it was turned on (and that's a violation)
+ALARM_JUDGE_ANYWAY_HOURS = 24  # a morning is judged even if Discord couldn't be read for this long after it
 
 # ── long-term goals (Long_Term_Goals.py) ──
 SUBGOAL_MAX_DAYS = 4  # a subgoal's due date is at most this many days after the day it's set
@@ -248,6 +279,8 @@ NETWORK_TIMEOUT_SECONDS = 20  # a Pushover / Discord request gives up after this
 # DIGEST_HOUR (or the first moment after it that the tracker runs), with every violation due by then.
 DIGEST_HOUR = 9
 DIGEST_RETRY_SECONDS = 1800  # a report that didn't go through (offline) is retried this often
+# v1.8: this long before the report, you're warned if the friend's Discord id (or the bot token) is missing
+REPORT_PROBLEM_WARNING_MINUTES_BEFORE = 10
 # v1.7: Claude's joke/poem added after the report, only with your OK (AI_Addition.py). This long before the report
 # the bot DMs YOU (user_snowflake_id) Claude's text; reply "yes" before the report goes out to add it.
 AI_ADDITION_ENABLED = True

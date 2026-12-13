@@ -1,15 +1,18 @@
+import hashlib
 import os
 import re
 import shutil
 import uuid
 from datetime import date, datetime, time as dtime, timedelta
 
+import Alarm_Times
 import Claude_Vision
 import Photos
 import Sync
 import Violations
 from App_Log import log
 from Config import (
+    ALARM_PROOF_MINUTES,
     DAY_JUDGE_DELAY_SECONDS,
     PHOTO_CHECK_BETA_DAYS,
     PHOTO_CHECK_DELETE_AFTER_MONTHS,
@@ -53,6 +56,21 @@ A check:
     can be made (or its prompt changed). Kept in the sync folder, renamed. Their fingerprints can't be sent as proof.
   - beta (chosen when it's made, PHOTO_CHECK_BETA_DAYS days): missing it isn't a violation and editing it is free;
     deleting it is still a violation. After that it's a normal check.
+  - due time (optional, v1.8 step c): the time of day the period's last photo is due on the period's last day,
+    "HH:MM"; none = midnight at the end of that day (checks made before due times existed have none). A period's
+    deadline is its last day at the due time. A photo has to be sent before the deadline (one taken on the last day
+    after it doesn't count), and a period is judged at its deadline, not at midnight, so a miss at 7 AM is in that
+    day's 9 AM report. Changing the due time is a violation out of beta, and it only applies from the next period
+    on (the period running when it's changed keeps the time it had, so a missed deadline can't be moved later). A
+    period whose deadline had passed before the check was made isn't judged (made at 5 PM with a 4 PM due time:
+    the first period is the next one).
+
+The wake-up alarm (step h; Alarm_Times.py has its data, Alarm.py the bot): one "every day" check can be linked to it.
+From the day after it's linked, that check's photo each day has to be sent between the alarm and ALARM_PROOF_MINUTES
+after it (alarm_window), by DM to the bot (submit_alarm_photo) or here like any other. Its own due time is wiped, and
+the alarm time changing from day to day is never a violation. A missed alarm counts even in beta. A DMed photo has
+no EXIF date to go by: Discord's own time for the message is when it was "taken" and sent. While it's linked (and for
+the rest of the day it's unlinked), its schedule and due time can't be changed and it can't be deleted.
 
 Proof: a JPEG (Photos.open_jpeg) with its EXIF date, taken in the check's current period, after the check was
 made, on a day that doesn't already have an approved photo for this period, never sent before (any check: SHA-256
@@ -65,7 +83,7 @@ waiting for Claude isn't judged until Claude answers.
 Violations (section Violations.PHOTO_CHECK; the free pass never applies):
   - a finished period without enough approved photos: one per period (key photo-check-<id>-<first>-<last>),
     rechecked against the newest data before the report (recheck). Not in beta.
-  - changing a check's schedule, changing its prompt (one each, not in beta)
+  - changing a check's schedule, its prompt or its due time (one each, not in beta)
   - deleting a check (always; out of beta only from PHOTO_CHECK_DELETE_AFTER_MONTHS after it was made)
   - making a check whose name matches one deleted before (lowercase, spaces/underscores/dashes ignored)
 A schedule change starts a new schedule on the day of the change (that day's period is the first again); the
@@ -75,12 +93,14 @@ Files, in this machine's sync folder (Sync.py) or data/photo_checks/ with sync o
 own and reads both:
   photo_checks_SECRETS.json             {"events": [{"id", "check", "type": created|edited|deleted, "at", "device",
                                           created: "name", "number", "beta", "schedule", "prompt", "good_sample",
-                                          "bad_sample", "reveal_name"; edited: any of "schedule", "prompt",
-                                          "good_sample", "bad_sample", "reveal_name"}]}   schedule = {"unit": day|week|month, "every", "times",
+                                          "bad_sample", "reveal_name", "due_time"; edited: any of "schedule",
+                                          "prompt", "good_sample", "bad_sample", "reveal_name", "due_time" (null =
+                                          back to midnight)}]}   schedule = {"unit": day|week|month, "every", "times",
                                           "every_day"}; a sample = {"device", "file", "hash"}
   photo_check_submissions_SECRETS.json  {"submissions": [{"id", "check", "device", "submitted_at", "taken_at",
                                           "hash", "status": approved|rejected|pending, "reason", "confidence",
-                                          "checked_at", "tries", "pending_file"}]}
+                                          "checked_at", "tries", "pending_file", "source" ("discord": DMed to the
+                                          bot; missing: sent here)}]}
   photo_check_samples_SECRETS/          the example photos (an unused one is deleted by the machine that has it)
 Two machines: the events of both are put in time order, so the latest change wins; anything after a check was
 deleted is ignored. Submissions are merged by id.
@@ -98,6 +118,8 @@ DAY, WEEK, MONTH = "day", "week", "month"
 UNITS = (DAY, WEEK, MONTH)
 UNIT_WORDS = {DAY: ("day", "days"), WEEK: ("week", "weeks"), MONTH: ("month", "months")}
 CREATED, EDITED, DELETED = "created", "edited", "deleted"
+ALARM_LINKED = "alarm_linked"  # not stored here: Alarm_Times' "linked" events, put in order with the check's own
+DISCORD = "discord"  # a submission's "source" when it was DMed to the bot
 APPROVED, REJECTED, PENDING = "approved", "rejected", "pending"
 STATUS_RANK = {APPROVED: 3, REJECTED: 2, PENDING: 1}
 GOOD, BAD = "good_sample", "bad_sample"
@@ -230,8 +252,113 @@ def period_label(first, last):
 
 
 def _end(last):
-    """The moment a period that ends on `last` is over (midnight after it)."""
+    """Midnight after the day `last` (a period's deadline when its check has no due time)."""
     return datetime.combine(last + timedelta(days=1), dtime.min)
+
+
+# ── due times ──
+
+DUE_TIME_FORMAT = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([ap])?\.?\s*m?\.?")
+
+
+def _clean_due_time(raw):
+    """A stored due time ("HH:MM") if it's a valid one, else None (midnight)."""
+    if not isinstance(raw, str):
+        return None
+    match = re.fullmatch(r"(\d{2}):(\d{2})", raw)
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    return raw if 0 <= hour <= 23 and 0 <= minute <= 59 and (hour, minute) != (0, 0) else None
+
+
+def parse_due_time(text):
+    """What the user typed -> "HH:MM", or None when it's empty (midnight, the end of the day). '4pm', '4:30 PM',
+    '16:30', '9 am' all work. Raises ValueError with a readable reason."""
+    text = (text or "").strip().lower()
+    if not text or text in ("midnight", "none"):
+        return None
+    match = DUE_TIME_FORMAT.fullmatch(text)
+    if not match:
+        raise ValueError("Write the due time like 4:00 PM, 4pm or 16:00 (or leave it empty for midnight).")
+    hour, minute, half = int(match.group(1)), int(match.group(2) or 0), match.group(3)
+    if half:
+        if not 1 <= hour <= 12:
+            raise ValueError("With AM/PM the hour is 1 to 12.")
+        hour = hour % 12 + (12 if half == "p" else 0)
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        raise ValueError("That isn't a time of day.")
+    if (hour, minute) == (0, 0):
+        raise ValueError("Leave the due time empty for midnight (the end of the last day).")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def describe_due_time(due_time):
+    """'4:00 PM', or 'midnight' for none."""
+    if due_time is None:
+        return "midnight"
+    hour, minute = (int(x) for x in due_time.split(":"))
+    return hour_label(hour, minute)
+
+
+def alarm_window(check, first, last):
+    """(alarm, last moment for the photo) if the period (first, last) is a day this check is the wake-up alarm's,
+    else None."""
+    alarm = check.get("alarm")
+    return alarm.window_on(first, check["id"]) if alarm is not None and first == last else None
+
+
+def is_alarm_check(check, now):
+    """Whether the check is linked to the wake-up alarm (or was until today: today's alarm still counts)."""
+    alarm = check.get("alarm")
+    return alarm is not None and check["id"] in (alarm.check, alarm.check_on(now.date()))
+
+
+def can_be_alarm(check):
+    """Only a check that's due every single day can be the alarm's."""
+    return check["schedule"]["unit"] == DAY and check["schedule"]["every"] == 1
+
+
+def describe_due(check, now):
+    """When the check's photos are due: its due time, or the wake-up alarm."""
+    alarm = check.get("alarm")
+    if alarm is None or alarm.check != check["id"]:
+        return describe_due_time(check["due_time"])
+    value = alarm.time_on(now.date() + timedelta(days=1))
+    return "with the wake-up alarm" + (f" ({Alarm_Times.describe(value)})" if value else "")
+
+
+def due_time_for(check, first):
+    """The due time of the check's period that starts on `first`: the one in effect when that period began (the
+    one it was made with for its first period). A change applies from the next period on."""
+    begins = datetime.combine(first, dtime.min)
+    due = check["due_times"][0][1]
+    for at, value in check["due_times"][1:]:
+        if at <= begins:
+            due = value
+    return due
+
+
+def first_period(schedule, due_time, now):
+    """(first, last) of the first period a check made now would have (the next one if today's deadline is over)."""
+    check = {"due_times": [(now, due_time)], "segments": [(now.date(), schedule)]}
+    first, last = period_containing(now.date(), schedule, now.date())
+    if deadline(check, first, last) <= now:
+        first, last = period_containing(now.date(), schedule, last + timedelta(days=1))
+    return first, last
+
+
+def deadline(check, first, last):
+    """The moment the period (first, last) is over: its last day at the due time, or midnight after it. On a day the
+    check is the wake-up alarm's, ALARM_PROOF_MINUTES after the alarm."""
+    window = alarm_window(check, first, last)
+    if window is not None:
+        return window[1]
+    due = due_time_for(check, first)
+    if due is None:
+        return _end(last)
+    hour, minute = (int(x) for x in due.split(":"))
+    return datetime.combine(last, dtime(hour, minute))
 
 
 # ── the checks (from every machine's events) ──
@@ -255,11 +382,15 @@ def _sample(raw):
 def load_checks(include_deleted=False):
     """Every check, by number. Each is a dict: id, number, label ('#3'), name, created_at, beta_until, device,
     schedule (now), segments [(start day, schedule)], prompt, good_sample, bad_sample, sample_hashes, reveal_name,
-    deleted_at, delete_in_beta, edits [(event, [changed: "schedule" / "prompt"], in beta, old schedule)],
-    readded_from."""
+    due_time (now: "HH:MM" or None = midnight), due_times [(from, due time)] (every value it had, oldest first),
+    deleted_at, delete_in_beta, edits [(event, [changed: "schedule" / "prompt" / "due_time"], in beta, old schedule,
+    old due time)], readded_from, alarm (the Alarm_Times.Alarm if the check was ever linked to it, else None)."""
+    alarm = Alarm_Times.load()
+    links = [{"id": e["id"], "check": e["check"], "at": e["at"], "type": ALARM_LINKED, "from": first}
+             for first, linked, e in alarm.links if linked is not None]
     checks = {}
     deleted_names = {}  # normalized name -> the check deleted with it
-    for e in _all_events():
+    for e in sorted(_all_events() + links, key=lambda e: (_parse(e["at"]), e["type"] == ALARM_LINKED)):
         cid, at, kind = e["check"], _parse(e["at"]), e.get("type")
         if kind == CREATED:
             schedule = _clean_schedule(e.get("schedule"))
@@ -274,14 +405,16 @@ def load_checks(include_deleted=False):
                 "prompt": str(e.get("prompt") or ""), GOOD: good, BAD: bad,
                 "sample_hashes": {s["hash"] for s in (good, bad) if s and s.get("hash")},
                 "reveal_name": e.get("reveal_name") is True, "deleted_at": None, "delete_in_beta": False, "edits": [],
+                "due_time": _clean_due_time(e.get("due_time")), "due_times": [(at, _clean_due_time(e.get("due_time")))],
                 "readded_from": deleted_names.get(normalize_name(name)),
+                "alarm": alarm if alarm.ever_linked(cid) else None,
             }
             continue
         check = checks.get(cid)
         if check is None or check["deleted_at"] is not None:
             continue  # nothing changes a deleted check (or one whose "created" hasn't arrived yet)
         if kind == EDITED:
-            changed, old_schedule = [], check["schedule"]
+            changed, old_schedule, old_due = [], check["schedule"], check["due_time"]
             schedule = _clean_schedule(e.get("schedule"))
             if schedule is not None and schedule != check["schedule"]:
                 check["schedule"] = schedule
@@ -303,7 +436,17 @@ def load_checks(include_deleted=False):
                         check["sample_hashes"].add(sample["hash"])
             if isinstance(e.get("reveal_name"), bool):
                 check["reveal_name"] = e["reveal_name"]
-            check["edits"].append((e, changed, at < check["beta_until"], old_schedule))
+            if "due_time" in e:
+                due = _clean_due_time(e.get("due_time"))
+                if due != check["due_time"]:
+                    check["due_time"] = due
+                    check["due_times"].append((at, due))
+                    changed.append("due_time")
+            check["edits"].append((e, changed, at < check["beta_until"], old_schedule, old_due))
+        elif kind == ALARM_LINKED:  # the alarm's time replaces its due time (and it has none if it's unlinked later)
+            if check["due_time"] is not None:
+                check["due_time"] = None
+                check["due_times"].append((datetime.combine(e["from"], dtime.min), None))
         elif kind == DELETED:
             check["deleted_at"] = at
             check["delete_in_beta"] = at < check["beta_until"]
@@ -338,6 +481,8 @@ def deletable_from(check):
 
 def can_delete(check, now):
     """(allowed, reason it isn't)."""
+    if is_alarm_check(check, now):
+        return False, alarm_locked_text(check, "deleted")
     if in_beta(check, now):
         return True, ""
     allowed_at = deletable_from(check)
@@ -346,6 +491,14 @@ def can_delete(check, now):
                        f"it was made. Photo check {check['label']} can be deleted from "
                        f"{day_label(allowed_at.date())} {clock(allowed_at)} on.")
     return True, ""
+
+
+def alarm_locked_text(check, what):
+    if check["alarm"].check == check["id"]:
+        return (f"Photo check {check['label']} is linked to your wake-up alarm, so it can't be {what}. Link the alarm to "
+                f"another check first (Home > Alarm).")
+    return (f"Photo check {check['label']} was linked to your wake-up alarm until today, and today's alarm still counts. "
+            f"It can be {what} tomorrow.")
 
 
 def sample_path(sample):
@@ -361,7 +514,8 @@ def sample_path(sample):
 
 def periods(check, until_day):
     """[(first, last, schedule)] of every period that started by until_day and that's judged: periods a schedule
-    change cut short, or that hadn't ended when the check was deleted, aren't in it."""
+    change cut short, that hadn't ended when the check was deleted, or whose deadline had passed before the check
+    was made (a due time earlier in the day than the moment it was made) aren't in it."""
     result = []
     segments = check["segments"]
     deleted_day = check["deleted_at"].date() if check["deleted_at"] else None
@@ -373,14 +527,19 @@ def periods(check, until_day):
                 break
             if deleted_day is not None and last >= deleted_day:
                 return result
-            result.append((first, last, schedule))
+            if deadline(check, first, last) > check["created_at"]:
+                result.append((first, last, schedule))
             first, last = period_containing(start, schedule, last + timedelta(days=1))
     return result
 
 
-def current_period(check, today):
+def current_period(check, now):
+    """(first, last, schedule) of the period photos go to now: the one with today in it, or once its deadline has
+    passed (a due time earlier today), the next one."""
     start, schedule = check["segments"][-1]
-    first, last = period_containing(start, schedule, today)
+    first, last = period_containing(start, schedule, now.date())
+    if deadline(check, first, last) <= now:
+        first, last = period_containing(start, schedule, last + timedelta(days=1))
     return first, last, schedule
 
 
@@ -408,14 +567,15 @@ def period_result(check, first, last, schedule, subs):
     """{"approved": sorted days with an approved photo, "pending": days with one waiting for Claude,
     "required": photos needed, "done": bool}"""
     approved, pending = set(), set()
-    end = _end(last)
+    end = deadline(check, first, last)
+    window = alarm_window(check, first, last)
     for s in subs:
         if s.get("check") != check["id"]:
             continue
         taken, sent = _parse(s.get("taken_at")), _parse(s.get("submitted_at"))
-        if taken is None or sent is None or sent >= end or taken < check["created_at"]:
+        if taken is None or sent is None or sent >= end or taken >= end or taken < check["created_at"]:
             continue
-        if not first <= taken.date() <= last:
+        if not first <= taken.date() <= last or (window is not None and min(taken, sent) < window[0]):
             continue
         if s.get("status") == APPROVED:
             approved.add(taken.date())
@@ -426,28 +586,34 @@ def period_result(check, first, last, schedule, subs):
             "done": len(approved) >= need}
 
 
-def is_beta_period(check, last):
-    """Whether a period was still in beta when it ended (missing it isn't a violation)."""
-    return _end(last) <= check["beta_until"]
+def is_beta_period(check, first, last):
+    """Whether a period was still in beta at its deadline (missing it isn't a violation). Never for the wake-up alarm."""
+    return alarm_window(check, first, last) is None and deadline(check, first, last) <= check["beta_until"]
 
 
 def status(check, now, subs=None):
     """The check's current period for the GUI and the reminders: {"first", "last", "label", "required", "approved",
-    "pending", "done", "needed" (still to send, pending ones counted as sent), "act_by" (the moment the next photo
-    has to be in to still make it, None when done), "possible", "beta"}."""
+    "pending", "done", "needed" (still to send, pending ones counted as sent), "deadline" (the period's), "act_by"
+    (the moment the next photo has to be in to still make it: midnight after its day, or the deadline for a photo
+    on the last day; None when done), "alarm" (alarm_window), "window_from" (when the photo due at act_by could first be taken), "possible",
+    "beta"}."""
     subs = submissions() if subs is None else subs
     today = now.date()
-    first, last, schedule = current_period(check, today)
+    first, last, schedule = current_period(check, now)
     result = period_result(check, first, last, schedule, subs)
     needed = max(0, result["required"] - len(result["approved"]) - len(result["pending"]))
+    ends = deadline(check, first, last)
     act_by, possible = None, True
     if needed:
         used_today = today in result["approved"] or today in result["pending"]
         act_by_day = last - timedelta(days=needed - 1)
-        possible = act_by_day >= (today + timedelta(days=1) if used_today else today)
-        act_by = _end(act_by_day)
+        possible = act_by_day >= max(first, today + timedelta(days=1) if used_today else today)
+        act_by = ends if act_by_day == last else _end(act_by_day)
+    alarm = alarm_window(check, first, last)
+    window_from = max(alarm[0] if alarm else datetime.combine(first, dtime.min), check["created_at"])
     return dict(result, first=first, last=last, label=period_label(first, last), needed=needed, act_by=act_by,
-                possible=possible, beta=is_beta_period(check, last), schedule=schedule)
+                deadline=ends, alarm=alarm, window_from=window_from, possible=possible, beta=is_beta_period(check, first, last),
+                schedule=schedule)
 
 
 # ── making, changing and deleting checks (the GUI) ──
@@ -504,9 +670,10 @@ def _write_event(event):
         write_json(EVENTS_PATH, data)
 
 
-def create_check(name, schedule, beta, prompt, good_path, bad_path, now=None, reveal_name=False):
-    """Make a check (after the GUI had Claude approve the prompt and the example photos). Returns the new check's
-    id. Raises ValueError (or Photos.PhotoError) with a readable reason."""
+def create_check(name, schedule, beta, prompt, good_path, bad_path, now=None, reveal_name=False, due_time=None):
+    """Make a check (after the GUI had Claude approve the prompt and the example photos). due_time: "HH:MM" (see
+    parse_due_time) or None for midnight. Returns the new check's id. Raises ValueError (or Photos.PhotoError) with a
+    readable reason."""
     now = now or datetime.now()
     name = (name or "").strip()
     problem, readded = name_status(name)
@@ -516,33 +683,47 @@ def create_check(name, schedule, beta, prompt, good_path, bad_path, now=None, re
     problem = prompt_problem(prompt)
     if problem:
         raise ValueError(problem)
+    if due_time is not None and _clean_due_time(due_time) is None:
+        raise ValueError("That due time isn't valid.")
     number = max([c["number"] for c in load_checks(include_deleted=True)] or [0]) + 1
     good = _store_sample(good_path, number, GOOD, now)
     bad = _store_sample(bad_path, number, BAD, now)
     check_id = uuid.uuid4().hex
     _write_event({"id": uuid.uuid4().hex, "check": check_id, "type": CREATED, "at": _iso(now), "device": DEVICE,
                   "name": name, "number": number, "beta": bool(beta), "schedule": schedule,
-                  "prompt": prompt.strip(), GOOD: good, BAD: bad, "reveal_name": bool(reveal_name)})
-    log(f"photo check #{number} made ({describe_schedule(schedule)}{', beta' if beta else ''}"
+                  "prompt": prompt.strip(), GOOD: good, BAD: bad, "reveal_name": bool(reveal_name),
+                  "due_time": due_time})
+    log(f"photo check #{number} made ({describe_schedule(schedule)}, due {describe_due_time(due_time)}"
+        f"{', beta' if beta else ''}"
         f"{', name shown in the report' if reveal_name else ''}"
         f"{'; re-adds a deleted name' if readded else ''})")
     return check_id
 
 
 def edit_costs(check, now):
-    """Whether changing this check's schedule or prompt now goes in the friend's report."""
+    """Whether changing this check's schedule, prompt or due time now goes in the friend's report."""
     return not in_beta(check, now)
 
 
-def edit_check(check_id, schedule=None, prompt=None, good_path=None, bad_path=None, now=None, reveal_name=None):
-    """Change a check. Returns the list of changes that go in the friend's report (out of beta: "schedule",
-    "prompt"; showing or hiding the name is always free). Raises ValueError with a readable reason."""
+KEEP = object()  # edit_check's due_time: leave it as it is
+
+
+def edit_check(check_id, schedule=None, prompt=None, good_path=None, bad_path=None, now=None, reveal_name=None,
+               due_time=KEEP):
+    """Change a check. due_time: "HH:MM", None (back to midnight) or KEEP. Returns the list of changes that go in
+    the friend's report (out of beta: "schedule", "prompt", "due_time"; showing or hiding the name is always free).
+    Raises ValueError with a readable reason."""
     now = now or datetime.now()
     check = find_check(check_id)
     if check is None:
         raise ValueError("That check doesn't exist anymore.")
     event = {"id": uuid.uuid4().hex, "check": check_id, "type": EDITED, "at": _iso(now), "device": DEVICE}
     changed = []
+    if is_alarm_check(check, now):
+        if schedule is not None and _clean_schedule(schedule) != check["schedule"]:
+            raise ValueError(alarm_locked_text(check, "given another schedule"))
+        if due_time is not KEEP and due_time != check["due_time"]:
+            raise ValueError(alarm_locked_text(check, "given a due time"))
     if schedule is not None:
         schedule = make_schedule(schedule["unit"], schedule["every"], schedule["times"], schedule.get("every_day"))
         if schedule != check["schedule"]:
@@ -554,6 +735,11 @@ def edit_check(check_id, schedule=None, prompt=None, good_path=None, bad_path=No
             raise ValueError(problem)
         event["prompt"] = prompt.strip()
         changed.append("prompt")
+    if due_time is not KEEP and due_time != check["due_time"]:
+        if due_time is not None and _clean_due_time(due_time) is None:
+            raise ValueError("That due time isn't valid.")
+        event["due_time"] = due_time
+        changed.append("due_time")
     if good_path:
         event[GOOD] = _store_sample(good_path, check["number"], GOOD, now)
     if bad_path:
@@ -564,7 +750,7 @@ def edit_check(check_id, schedule=None, prompt=None, good_path=None, bad_path=No
     if not changed and not good_path and not bad_path and not reveal:
         raise ValueError("Nothing was changed.")
     _write_event(event)
-    what = changed + (["example photos"] if good_path or bad_path else [])
+    what = [c.replace("_", " ") for c in changed] + (["example photos"] if good_path or bad_path else [])
     if reveal:
         what.append("name shown in the report" if reveal_name else "name hidden in the report")
     log(f"photo check {check['label']} edited ({', '.join(what)}{', in beta' if in_beta(check, now) else ''})")
@@ -668,12 +854,22 @@ def submit_photo(check_id, path, now=None, check_fn=None):
         return "error", (f"This photo was taken {day_label(taken.date())} {clock(taken)}, before photo check "
                          f"{check['label']} was made. Only photos taken after that count.")
     subs = submissions()
-    first, last, schedule = current_period(check, now.date())
+    first, last, schedule = current_period(check, now)
     label = period_label(first, last)
+    window = alarm_window(check, first, last)
+    if window is not None and taken < window[0]:
+        return "error", (f"Photo check {check['label']} is your wake-up alarm: its photo has to be taken and sent "
+                         f"between the alarm and {ALARM_PROOF_MINUTES} minutes after it, the next one "
+                         f"{day_label(first)} from {clock(window[0])} to {clock(window[1])}. This one was taken "
+                         f"{day_label(taken.date())} {clock(taken)}.")
     if taken.date() < first:
         return "error", (f"This photo was taken {day_label(taken.date())}, before this period ({label}). A photo "
-                         f"only counts for the period it was taken in, sent before that period is over; late photos "
-                         f"don't count.")
+                         f"only counts for the period it was taken in, sent before that period's deadline "
+                         f"({when_text(deadline(check, first, last), now.date())} for this one); late photos don't "
+                         f"count.")
+    if taken >= deadline(check, first, last):
+        return "error", (f"This photo was taken {day_label(taken.date())} {clock(taken)}, after this period's "
+                         f"deadline. Late photos don't count.")
     if digest in used_hashes(checks, subs):
         return "error", ("This exact photo was already sent (or it's a check's example photo). Every photo can be "
                          "used only once.")
@@ -685,9 +881,9 @@ def submit_photo(check_id, path, now=None, check_fn=None):
         return "error", (f"There's already a photo taken {day_label(taken.date())} for this period. Each photo has to "
                          f"be taken on a different day.")
 
-    os.makedirs(PENDING_DIR, exist_ok=True)
-    copy_name = f"{now:%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.jpg"
+    copy_name = _pending_name(now)
     try:
+        os.makedirs(PENDING_DIR, exist_ok=True)
         shutil.copy2(path, os.path.join(PENDING_DIR, copy_name))
     except OSError as e:
         return "error", f"Couldn't read the photo ({type(e).__name__})."
@@ -695,20 +891,12 @@ def submit_photo(check_id, path, now=None, check_fn=None):
              "taken_at": _iso(taken), "hash": digest, "status": PENDING, "reason": "", "confidence": None,
              "checked_at": None, "tries": 1, "pending_file": copy_name}
     try:
-        verdict = _ask(check, os.path.join(PENDING_DIR, copy_name), ask)
-    except Claude_Vision.VisionError as e:
-        if not e.temporary:
-            _drop_pending_copy(copy_name)
-            return "error", f"{e}\n\nThe photo wasn't sent. Fix that and send it again."
-        entry["reason"] = str(e)
-        _record(entry)
-        log(f"photo check {check['label']}: photo saved, Claude check pending: {e}")
-        return PENDING, (f"{e}\n\nThe photo counts as sent at {clock(now)}; the tracker asks Claude again every "
-                         f"{VISION_RETRY_SECONDS // 60} minutes (on this computer, keep it on).")
-    _apply(entry, verdict)
-    _drop_pending_copy(copy_name)
-    _record(entry)
-    log(f"photo check {check['label']}: photo {entry['status']} (confidence {entry['confidence']})")
+        verdict = _check_copy(check, entry, ask)
+    except Claude_Vision.VisionError as e:  # not temporary: nothing was sent
+        return "error", f"{e}\n\nThe photo wasn't sent. Fix that and send it again."
+    if verdict is None:
+        return PENDING, (f"{entry['reason']}\n\nThe photo counts as sent at {clock(now)}; the tracker asks Claude again "
+                         f"every {VISION_RETRY_SECONDS // 60} minutes (on this computer, keep it on).")
     if verdict.approved:
         have = len(result["approved"]) + 1
         progress = (f"{label} is done." if have >= result["required"] else
@@ -718,9 +906,88 @@ def submit_photo(check_id, path, now=None, check_fn=None):
                       f"a new one.")
 
 
-def retry_pending(now=None, check_fn=None):
+def _pending_name(now):
+    return f"{now:%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.jpg"
+
+
+def _check_copy(check, entry, ask, keep_always=False):
+    """Have Claude check the copy in the pending folder and record the answer. Returns the verdict, or None if Claude
+    couldn't answer now (recorded as pending, entry["reason"] says why). Raises VisionError, with nothing recorded, for a
+    problem that won't fix itself (keep_always: that's recorded as pending too)."""
+    try:
+        verdict = _ask(check, os.path.join(PENDING_DIR, entry["pending_file"]), ask)
+    except Claude_Vision.VisionError as e:
+        if not e.temporary and not keep_always:
+            _drop_pending_copy(entry["pending_file"])
+            raise
+        entry["reason"] = str(e)
+        _record(entry)
+        log(f"photo check {check['label']}: photo saved, Claude check pending: {e}")
+        return None
+    copy_name = entry["pending_file"]
+    _apply(entry, verdict)
+    _drop_pending_copy(copy_name)
+    _record(entry)
+    log(f"photo check {check['label']}: photo {entry['status']} (confidence {entry['confidence']})")
+    return verdict
+
+
+def submit_alarm_photo(check_id, data, sent_at, source_id, check_fn=None):
+    """A photo DMed to the bot for the wake-up alarm: `data` its bytes, sent_at Discord's time for the message,
+    source_id the attachment's id (the same one again does nothing). Returns (status, message) like submit_photo,
+    the message being for a DM (no check names), or (None, "") when there's nothing to say. Blocks for Claude."""
+    ask = check_fn or Claude_Vision.check_photo
+    checks = load_checks(include_deleted=True)
+    check = next((c for c in checks if c["id"] == check_id and c["deleted_at"] is None), None)
+    window = alarm_window(check, sent_at.date(), sent_at.date()) if check is not None else None
+    if window is None:
+        return None, ""
+    day, label = sent_at.date(), f"photo check {check['label']}"
+    until = f"You have until {clock(window[1])}."
+    if sent_at < window[0]:
+        return "error", (f"Too early: the photo for {label} only counts from {clock(window[0])} (your alarm) to "
+                         f"{clock(window[1])}. Send a new one then.")
+    if sent_at >= window[1]:
+        return "error", f"Too late: the photo for {label} had to be here before {clock(window[1])}."
+    subs = submissions()
+    entry_id = f"{DISCORD}-{source_id}"
+    if any(s["id"] == entry_id for s in subs):
+        return None, ""
+    schedule = next((s for f, l, s in periods(check, day) if f == day and l == day), check["schedule"])
+    if period_result(check, day, day, schedule, subs)["done"]:
+        return None, ""
+    digest = hashlib.sha256(data).hexdigest()
+    if digest in used_hashes(checks, subs):
+        return "error", f"This exact photo was already sent (or it's an example photo). Take a new one. {until}"
+    copy_name = _pending_name(sent_at)
+    path = os.path.join(PENDING_DIR, copy_name)
+    os.makedirs(PENDING_DIR, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    try:
+        image = Photos.open_image(path)
+        has_date = Photos.datetime_taken(path, image) is not None
+        image.close()
+    except Photos.PhotoError:
+        _drop_pending_copy(copy_name)
+        return "error", f"That file can't be opened as a photo. {Photos.IPHONE_HINT} {until}"
+    log(f"photo check {check['label']}: a photo came in on Discord ({'with' if has_date else 'without'} its EXIF date)")
+    entry = {"id": entry_id, "check": check_id, "device": DEVICE, "submitted_at": _iso(sent_at),
+             "taken_at": _iso(sent_at), "hash": digest, "status": PENDING, "reason": "", "confidence": None,
+             "checked_at": None, "tries": 1, "pending_file": copy_name, "source": DISCORD}
+    verdict = _check_copy(check, entry, ask, keep_always=True)  # sent in time: a problem here isn't the photo's fault
+    if verdict is None:
+        return PENDING, (f"Got it, sent in time at {clock(sent_at)}, but Claude couldn't check it yet ({entry['reason']}) "
+                         f"It's tried again every {VISION_RETRY_SECONDS // 60} minutes.")
+    if verdict.approved:
+        return APPROVED, f"Approved, {label} is done for today. {verdict.reason}"
+    return REJECTED, f"Not accepted: {verdict.reason}\nSend a new photo. {until}"
+
+
+def retry_pending(now=None, check_fn=None, tell_discord=None):
     """Ask Claude again about this machine's photos it couldn't check yet (each at most every VISION_RETRY_SECONDS).
-    Returns [(status, message)] for the ones that got an answer."""
+    Returns [(status, message)] for the ones that got an answer; tell_discord(message without names) is called for the
+    ones that came in on Discord."""
     now = now or datetime.now()
     ask = check_fn or Claude_Vision.check_photo
     own = read_json(SUBMISSIONS_PATH, {}).get("submissions", [])
@@ -753,6 +1020,9 @@ def retry_pending(now=None, check_fn=None):
                 _apply(update, verdict)
                 results.append((update["status"], f"{what} was "
                                                   f"{'approved' if verdict.approved else 'not accepted'}: {verdict.reason}"))
+        if s.get("source") == DISCORD and update.get("status") in (APPROVED, REJECTED) and tell_discord is not None:
+            tell_discord(f"The photo you sent at {clock(sent) if sent else '?'} was "
+                         f"{'approved' if update['status'] == APPROVED else 'not accepted'}: {update['reason']}")
         _update(s["id"], update)
         if update.get("status") in (APPROVED, REJECTED):
             _drop_pending_copy(s.get("pending_file"))
@@ -798,6 +1068,10 @@ def period_key(check, first, last):
 
 def _period_text(check, first, last, result):
     label = period_label(first, last)
+    window = alarm_window(check, first, last)
+    if window is not None:
+        return (f"{label}: I didn't prove I was up for my {clock(window[0])} alarm (photo check {report_label(check)}: "
+                f"no approved photo by {clock(window[1])})")
     if result["required"] == 1:
         return f"Photo check {report_label(check)}: no approved photo for {label}"
     have = len(result["approved"])
@@ -810,32 +1084,35 @@ def judge(now=None):
     are no-ops. Returns [(check, first, last)] for beta periods that were missed (not violations, for a popup)."""
     now = now or datetime.now()
     oldest = now.date() - timedelta(days=JUDGE_LOOKBACK_DAYS)
-    last_finished = (now - timedelta(seconds=DAY_JUDGE_DELAY_SECONDS)).date() - timedelta(days=1)
+    judged_until = now - timedelta(seconds=DAY_JUDGE_DELAY_SECONDS)  # a period is judged this long after its deadline
     subs = submissions()
     beta_misses = []
     for check in load_checks(include_deleted=True):
-        for first, last, schedule in periods(check, last_finished):
-            if last > last_finished or last < oldest:
+        for first, last, schedule in periods(check, judged_until.date()):
+            ends = deadline(check, first, last)
+            if ends > judged_until or last < oldest:
                 continue
+            if alarm_window(check, first, last) is not None and not Alarm_Times.read_past(ends, now):
+                continue  # its photo may be on Discord, not read yet (the PC was asleep, offline, ...)
             result = period_result(check, first, last, schedule, subs)
             if result["done"] or result["pending"]:
                 continue
-            if is_beta_period(check, last):
+            if is_beta_period(check, first, last):
                 beta_misses.append((check, first, last))
                 continue
             Violations.record(Violations.PHOTO_CHECK, period_key(check, first, last),
-                              _period_text(check, first, last, result), _end(last), day=last, now=now)
+                              _period_text(check, first, last, result), ends, day=last, now=now)
         for key, text, at in change_violations(check, oldest):
             Violations.record(Violations.PHOTO_CHECK, key, text, at, now=now)
     return beta_misses
 
 
 def change_violations(check, oldest=None):
-    """[(key, text, when)] of the check's costly changes (schedule / prompt edits out of beta, its delete, re-adding a
-    deleted name), from `oldest` (a date) on. The text uses the check's current report_label."""
+    """[(key, text, when)] of the check's costly changes (schedule / prompt / due time edits out of beta, its delete,
+    re-adding a deleted name), from `oldest` (a date) on. The text uses the check's current report_label."""
     label = report_label(check)
     found = []
-    for event, changed, beta, old_schedule in check["edits"]:
+    for event, changed, beta, old_schedule, old_due in check["edits"]:
         at = _parse(event["at"])
         if beta or (oldest is not None and at.date() < oldest):
             continue
@@ -847,6 +1124,11 @@ def change_violations(check, oldest=None):
         if "prompt" in changed:
             found.append((f"{KEY_PREFIX}prompt-{event['id']}",
                           f"I changed what photo check {label} asks for (its instructions for the AI)", at))
+        if "due_time" in changed:
+            new_due = _clean_due_time(event.get("due_time"))
+            found.append((f"{KEY_PREFIX}due-time-{event['id']}",
+                          f"I changed the due time of photo check {label} (from {describe_due_time(old_due)} to "
+                          f"{describe_due_time(new_due)})", at))
     if check["deleted_at"] is not None and (oldest is None or check["deleted_at"].date() >= oldest):
         found.append((f"{KEY_PREFIX}deleted-{check['id']}",
                       f"I deleted photo check {label}" + (" (it was in its trial period)"
@@ -887,10 +1169,12 @@ def recheck(violation, now):
 
 # ── reminders (the tracker's popups) ──
 
-def reminder_level(hours_left):
-    """The reminder mark the time left has reached (the smallest of PHOTO_CHECK_REMINDER_HOURS at or above it),
-    or None while there's more time than the biggest one."""
-    marks = [h for h in PHOTO_CHECK_REMINDER_HOURS if hours_left <= h]
+def reminder_level(hours_left, window_hours):
+    """The reminder mark the time left has reached (the smallest of PHOTO_CHECK_REMINDER_HOURS at or above it), or
+    None before the first one. A mark only counts when the photo could be taken for longer than that before it's due
+    (window_hours): the day-before reminder only when there's more than a day to take it, and no 2-hour reminder for
+    a daily check due at 1:30 AM (it would come before the day the photo can be taken)."""
+    marks = [h for h in PHOTO_CHECK_REMINDER_HOURS if h < window_hours and hours_left <= h]
     return min(marks) if marks else None
 
 
@@ -906,7 +1190,8 @@ def reminders(now, subs=None):
         if not st["possible"]:
             due.append((check, st, None))
             continue
-        level = reminder_level((st["act_by"] - now).total_seconds() / 3600)
+        level = reminder_level((st["act_by"] - now).total_seconds() / 3600,
+                               (st["act_by"] - st["window_from"]).total_seconds() / 3600)
         if level is not None:
             due.append((check, st, level))
     return due
@@ -924,6 +1209,10 @@ def describe_need(check, st, now):
     return f"needs {photos} for {st['label']}, the next one by {when_text(st['act_by'], now.date())}"
 
 
+def _hours(h):
+    return f"{h:g} hour{'s' if h != 1 else ''}"
+
+
 def rules_text():
     """Everything about photo checks, for the GUI's "i" button."""
     beta, months = PHOTO_CHECK_BETA_DAYS, PHOTO_CHECK_DELETE_AFTER_MONTHS
@@ -934,13 +1223,15 @@ Schedules
 - Every 1 to {PHOTO_CHECK_MAX_EVERY[DAY]} days, 1 to {PHOTO_CHECK_MAX_EVERY[WEEK]} weeks, or 1 to {PHOTO_CHECK_MAX_EVERY[MONTH]} months, and how many photos each period needs (1 by default).
 - Weeks are Sunday to Saturday. Months are the 1st to the last day. A day ends at midnight.
 - Every photo in a period has to be taken on a different day, so a week can ask for at most 7, and a month for at most {PHOTO_CHECK_MONTH_MAX_TIMES} (or "every day").
+- Due time (optional): the time of day a period's last photo is due, on the period's last day (for a weekly check due at 4:00 PM, Saturday at 4:00 PM). Without one it's midnight at the end of that day. Photos for the other days only have to be taken on their own day.
+- A missed period is judged at its due time, not at midnight: one missed at 7 AM goes in that morning's 9 AM report, one missed at 4 PM in the next morning's.
 - A new check starts right away: the day (daily), week (weekly) or month (monthly) it's made in is its first period. A weekly check made on a Thursday has 3 days in its first week. If that first period has fewer days left than photos it needs, it needs one photo every day that's left.
 
 Sending a photo
 - Use the "Send photo..." button next to the check, or the "Choose photo..." button on a reminder.
 - JPEG (.jpg) photos only. iPhones take HEIC photos unless you set Settings > Camera > Formats > Most Compatible; HEIC photos are always refused.
 - The photo has to have its original date in it (EXIF). Screenshots, edited photos and copies saved from messaging apps usually don't, and get refused. Copy the original from your phone.
-- It has to be taken in the check's current period, after the check was made, and sent before the period ends. A photo sent late doesn't count, and the missed period is still a violation.
+- It has to be taken in the check's current period, after the check was made, and sent before the period's due time. A photo sent late doesn't count, and the missed period is still a violation.
 - Each photo can be used only once (for any check), and a check's example photos can't be sent as proof.
 - Claude has to pass it and be at least {PHOTO_CHECK_MIN_CONFIDENCE}% sure. Its reason is shown either way. If Claude can't be reached (offline), the photo counts as sent and is checked again later by the computer it was sent from.
 - Proof photos aren't kept, only Claude's answer.
@@ -949,7 +1240,13 @@ Missing a check
 - A period that ends without enough approved photos goes in your friend's 9 AM report: one violation per missed period (2 photos needed and 1 sent is still one violation).
 - The report calls a check by its number (photo check #3), unless you chose to show its name (see below).
 - The free pass doesn't apply to photo checks; it's only for daily work goals.
-- You're reminded with popups when {', '.join(f'{h:g}' for h in PHOTO_CHECK_REMINDER_HOURS)} hours are left to send the next photo in time.
+- You're reminded with a popup {_hours(min(PHOTO_CHECK_REMINDER_HOURS))} before the next photo is due, and, when there's more than a day to take it, also {_hours(max(PHOTO_CHECK_REMINDER_HOURS))} before (the day before).
+
+The wake-up alarm (Home > Alarm)
+- One check that's due every day can be linked to your wake-up alarm. From the next day on, its photo has to be sent within {ALARM_PROOF_MINUTES} minutes of the alarm, every day; a missed one goes in your friend's report, even in beta.
+- The bot asks you for tomorrow's alarm on Discord in the evening. Without an answer by midnight, the last alarm time stays. Nothing changes a morning's alarm after midnight.
+- Send the photo to the bot on Discord (that's what counts as when it was taken), or here with its original date in it.
+- Linking wipes the check's own due time. While it's linked, its schedule and due time can't be changed and it can't be deleted; you can link another check instead.
 
 Showing a check's name in the report
 - By default your friend's report never says what a check is, only its number: "photo check #3".
@@ -962,6 +1259,7 @@ Beta
 
 Changing and deleting
 - Changing a check's schedule goes in your friend's report. The new schedule starts the day you change it (that day's period is its first), and the period it cut short isn't judged.
+- Changing its due time goes in your friend's report too, and the new due time only applies from the next period on (the period you change it in keeps its old one).
 - Changing its prompt goes in your friend's report too, and the new prompt has to pass Claude's review and the example photo test again. You can replace the example photos on the same screen (the old ones are deleted).
 - A check can be deleted only {months} month after it was made (any time in beta), and deleting goes in your friend's report.
 - Names are remembered after a check is deleted: making a check with the same name again goes in your friend's report too (capitals, spaces, dashes and underscores don't make it a different name).

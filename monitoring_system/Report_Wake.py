@@ -1,9 +1,9 @@
-import ctypes
 import threading
 from datetime import datetime, time as dtime, timedelta
 
 import Sync
 import Violations
+import Wake
 from App_Log import log
 from Config import DIGEST_HOUR, REPORT_STAY_AWAKE_MAX_MINUTES, REPORT_WAKE_MINUTES_BEFORE
 
@@ -16,7 +16,7 @@ screen, but the tracker is still running in your session if it was running when 
 an overnight restart it isn't, and then nothing happens until you sign in).
 
 Windows puts a PC that woke up on its own back to sleep after about 2 minutes without keyboard or mouse input,
-so the tracker asks it to stay awake (SetThreadExecutionState with ES_SYSTEM_REQUIRED; the screen stays off)
+so the tracker asks it to stay awake (Wake.hold; the screen stays off)
 from shortly before the wake time until the report is done, then lets go and Windows sleeps again. "Done" =
 the machine that sends the report (Sync.can_judge) has judged and tried to send after DIGEST_HOUR:00, and
 today's report went out or there was nothing to send. It gives up REPORT_STAY_AWAKE_MAX_MINUTES after
@@ -28,13 +28,7 @@ after the report check. The tracker loop starts a run right after it notices a w
 2 minutes.
 '''
 
-ES_CONTINUOUS = 0x80000000
-ES_SYSTEM_REQUIRED = 0x00000001
 EARLY_MINUTES = 5  # holding starts this long before the wake time (the task can fire a little early or late)
-
-_kernel32 = ctypes.windll.kernel32
-_kernel32.SetThreadExecutionState.restype = ctypes.c_uint32
-_kernel32.SetThreadExecutionState.argtypes = [ctypes.c_uint32]
 
 
 def report_time(now):
@@ -55,45 +49,14 @@ def report_done(now):
     return not any(v["due"] is None or v["due"] <= now for v in Violations.waiting())
 
 
-class _Holder:
-    """Owns the execution state on one thread of its own: SetThreadExecutionState belongs to the thread that
-    calls it, and the hold ends when that thread does (here: when the tracker exits)."""
+HOLD_REASON = "friend report"
 
-    def __init__(self):
-        self._cond = threading.Condition()
-        self._want = False
-        self._thread = None
-
-    def set(self, want):
-        with self._cond:
-            if want == self._want:
-                return False
-            self._want = want
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._run, name="stay-awake", daemon=True)
-                self._thread.start()
-            self._cond.notify()
-            return True
-
-    def _run(self):
-        applied = False
-        while True:
-            with self._cond:
-                while self._want == applied:
-                    self._cond.wait()
-                want = self._want
-            if not _kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if want else 0)):
-                log("WARNING: Windows refused the keep-awake request (SetThreadExecutionState)")
-            applied = want
-
-
-_holder = _Holder()
 _lock = threading.Lock()
 _done_on = None  # the date today's report was done (no holding again that day)
 
 
 def holding():
-    return _holder._want
+    return HOLD_REASON in Wake.holding()
 
 
 def tick(now=None, judged=False, set_state=None):
@@ -101,7 +64,7 @@ def tick(now=None, judged=False, set_state=None):
     report (Sync.can_judge was true). set_state replaces the real keep-awake call (tests): fn(bool) -> changed."""
     global _done_on
     now = now or datetime.now()
-    set_state = set_state or _holder.set
+    set_state = set_state or (lambda want: Wake.hold(HOLD_REASON, want))
     with _lock:
         start, end = window(now)
         if not start <= now < end:

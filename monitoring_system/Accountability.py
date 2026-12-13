@@ -1,9 +1,11 @@
 import threading
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, time as dtime, timedelta
 
 import AI_Addition
+import Alarm
+import Discord_Notifier
 import Long_Term_Goals
 import Photo_Checks
 import Photos
@@ -14,7 +16,8 @@ import Update_Window
 import Violations
 import Work_Goals
 from App_Log import log
-from Config import DRIVE_WARNING_REPEAT_SECONDS, SUBGOAL_REMINDER_SECONDS, SYNC_STATUS_SECONDS, VISION_RETRY_SECONDS
+from Config import (DIGEST_HOUR, DRIVE_WARNING_REPEAT_SECONDS, REPORT_PROBLEM_WARNING_MINUTES_BEFORE,
+                    SUBGOAL_REMINDER_SECONDS, SYNC_STATUS_SECONDS, VISION_RETRY_SECONDS)
 from Gui_Launcher import open_gui
 from Push_Notifier import notify
 from Work_Goals import day_label, hour_label
@@ -25,6 +28,7 @@ the tracker's side of v1.6's accountability rules, run from Computer_Tracker.py:
   - run(), at start, after midnight and every ACCOUNTABILITY_CHECK_SECONDS, on a background thread (a slow
     network never stalls the tracker loop; a run still going makes the next call a no-op):
       1. announces update windows that ended
+      (then the wake-up alarm, Alarm.py: reads your Discord messages and asks for tomorrow's alarm, before judging)
       2. judges finished days and deadlines: Work_Goals.judge, Photo_Checks.judge, Long_Term_Goals.judge (each
          violation goes to Violations.record: phone push + a popup here); a missed photo check period in beta
          is only a popup
@@ -33,7 +37,8 @@ the tracker's side of v1.6's accountability rules, run from Computer_Tracker.py:
          machine) and the "set your next subgoal" reminder (every SUBGOAL_REMINDER_SECONDS while none is set)
       4. re-asks Claude about photos it couldn't check yet (this machine's), and once an hour deletes example
          photos no check uses anymore (Photo_Checks.cleanup)
-      5. sends the friend's report when it's due (Violations.send_due_report)
+      5. sends the friend's report when it's due (Violations.send_due_report); shortly before, warns you (popup +
+         phone push) if it can't be sent because the friend's Discord id or the bot token is missing
       6. keeps the PC awake around the report time until the report is done (Report_Wake.tick, also at the start
          of every run: a PC that woke itself up for the report goes back to sleep after ~2 minutes otherwise)
 Two machines (Sync.py): every run also writes this machine's status.json (at most every SYNC_STATUS_SECONDS)
@@ -63,6 +68,7 @@ class Accountability:
         self._judging = None  # whether this machine judged last time (logged when it changes)
         self._last_drive_warning = None
         self._last_cleanup = None
+        self.alarm = Alarm.AlarmBot()
         Violations.set_listener(self._on_violation)
 
     # ── popups ──
@@ -92,6 +98,13 @@ class Accountability:
 
     # ── every minute ──
 
+    def on_resume(self, now):
+        """The PC was asleep until now (Computer_Tracker.py): if it woke up for the wake-up alarm, keep it awake."""
+        try:
+            self.alarm.on_resume(now)
+        except Exception:
+            log(f"WARNING: wake-up alarm after a wake failed:\n{traceback.format_exc()}")
+
     def run(self):
         if self._running.acquire(blocking=False):
             threading.Thread(target=self._work, name="accountability", daemon=True).start()
@@ -104,11 +117,15 @@ class Accountability:
             for end in Update_Window.take_ended(now):
                 self.ui.call(self.ui.show_message, "Update window over",
                              f"The update window ended at {_clock(end)}. From now on the tracker has to keep running.")
+            try:  # your Discord messages (alarm times, the morning's photo) before anything is judged
+                self.alarm.tick(now)
+            except Exception:
+                log(f"WARNING: wake-up alarm check failed:\n{traceback.format_exc()}")
             judging = Sync.can_judge(now)
             self._log_judging(judging, now)
             beta_misses = []
             if judging:
-                for judge in (Work_Goals.judge, Photo_Checks.judge, Long_Term_Goals.judge):
+                for judge in (Work_Goals.judge, Photo_Checks.judge, Alarm.judge, Long_Term_Goals.judge):
                     try:
                         found = judge(now)
                         if judge is Photo_Checks.judge:
@@ -125,7 +142,7 @@ class Accountability:
             if time.monotonic() - self._last_retry >= VISION_RETRY_SECONDS / 2:
                 self._last_retry = time.monotonic()
                 try:
-                    for status, message in Photo_Checks.retry_pending(now):
+                    for status, message in Photo_Checks.retry_pending(now, tell_discord=self.alarm.tell):
                         self.ui.call(self.ui.show_message, "Photo check", message)
                 except Exception:
                     log(f"WARNING: photo check retry failed:\n{traceback.format_exc()}")
@@ -138,12 +155,14 @@ class Accountability:
             self._sync_checks(now)
             self._drive_check(now)
             if judging:
+                self._report_problem_check(now)
                 try:  # Claude's addition: ask you on Discord before 9 AM, read your yes/no (AI_Addition.py)
                     AI_Addition.tick(now, lambda: Violations.preview_report(now), Violations.report_sent)
                 except Exception:
                     log(f"WARNING: Claude's addition check failed:\n{traceback.format_exc()}")
                 Violations.send_due_report(now)
             self._report_wake(now, judged=judging)
+            self.alarm.back_to_sleep(datetime.now())  # last: the PC may be asleep after this line
         except Exception:
             log(f"WARNING: accountability check failed:\n{traceback.format_exc()}")
         finally:
@@ -187,6 +206,28 @@ class Accountability:
         notify(text)
         self.ui.call(self.ui.show_message, "Google Drive isn't running", text)
 
+    def _report_problem_check(self, now):
+        """From REPORT_PROBLEM_WARNING_MINUTES_BEFORE the report on: if there's one to send but the Discord info file
+        has no friend id (or token), say so while there's still time to fix it. Once a day."""
+        report_at = datetime.combine(now.date(), dtime(DIGEST_HOUR))
+        key = f"report-problem-{now.date()}"
+        if (key in self._shown
+                or not report_at - timedelta(minutes=REPORT_PROBLEM_WARNING_MINUTES_BEFORE) <= now < report_at):
+            return
+        try:
+            problem = Discord_Notifier.friend_problem()
+            if not problem or Violations.preview_report(now) is None:
+                return
+        except Exception:
+            log(f"WARNING: checking whether the report can be sent failed:\n{traceback.format_exc()}")
+            return
+        self._shown.add(key)
+        text = (f"Your friend's {hour_label(DIGEST_HOUR)} report can't be sent: {problem}. Put it in before then. "
+                f"Until it's there, the report waits and keeps being retried.")
+        log(f"WARNING: the friend's report can't be sent: {problem}; warned")
+        notify(text, 1)
+        self.ui.call(self.ui.show_message, "Your friend's report can't be sent", text)
+
     def _sync_checks(self, now):
         """Every SYNC_STATUS_SECONDS: is the other machine syncing / checking in?"""
         if not Sync.peers():
@@ -205,8 +246,8 @@ class Accountability:
 
     def _photo_check_popups(self, now, judging):
         """A reminder popup (and, from the judging machine, a phone push without the check's name) each time a
-        check's period reaches a PHOTO_CHECK_REMINDER_HOURS mark before its next photo is due; one popup when a
-        period can't be met anymore."""
+        check's period reaches a PHOTO_CHECK_REMINDER_HOURS mark before its next photo is due (2 hours before, and the
+        day before when there's more than a day to take it); one popup when a period can't be met anymore."""
         for check, st, level in Photo_Checks.reminders(now):
             key = f"photo-check-{check['id']}-{st['first']}-{st['needed']}-{level}"
             if key in self._shown:
@@ -217,7 +258,7 @@ class Accountability:
             label = f"photo check {check['label']}"
             if level is None:
                 text = (f"{check['name']} ({label}) {Photo_Checks.describe_need(check, st, now)}. The period ends "
-                        f"{Photo_Checks.when_text(Photo_Checks._end(st['last']), now.date())}. {outcome}")
+                        f"{Photo_Checks.when_text(st['deadline'], now.date())}. {outcome}")
                 push = f"Photo check {check['label']} can't be met this period anymore."
             else:
                 left = st["act_by"] - now
@@ -235,7 +276,7 @@ class Accountability:
 
     def _beta_miss_popups(self, now, misses):
         for check, first, last in misses:
-            if (now - Photo_Checks._end(last)).total_seconds() > 86400:
+            if (now - Photo_Checks.deadline(check, first, last)).total_seconds() > 86400:
                 continue  # old news (a restart judges everything again)
             key = f"photo-check-beta-miss-{check['id']}-{first}"
             if key in self._shown:

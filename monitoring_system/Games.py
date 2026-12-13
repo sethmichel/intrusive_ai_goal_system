@@ -21,7 +21,7 @@ from Config import (
     GAME_WEEKLY_LIMIT_HOURS,
     GAME_WEEKLY_WARN_EVERY_MINUTES,
     GAME_WEEKLY_WARN_HOURS,
-    GAMES_ALLOWED_FROM_HOUR,
+    FREE_TIME_FROM_HOUR,
     GAMES_CATEGORY,
     NOT_GAMES,
     WEEK_FIRST_WEEKDAY,
@@ -41,7 +41,7 @@ another category doesn't stop it counting. Config.NOT_GAMES (the Steam client an
 Websites in the Games category (guides, wikis) aren't games here.
 
 Rules, checked every poll for the app in front (GameGuard.police):
-  - every game is blocked from midnight until GAMES_ALLOWED_FROM_HOUR (2 PM), every day
+  - every game is blocked from midnight until FREE_TIME_FROM_HOUR (2 PM, the freedom cutoff), every day
   - GAME_DAILY_LIMIT_HOURS (2h) of game time a day: then blocked until midnight (and then until 2 PM)
   - GAME_WEEKLY_LIMIT_HOURS (20h) a week (Sunday to Saturday): then blocked until the week is over
   - popups: at GAME_DAILY_WARN_HOURS (1.5h) and every GAME_DAILY_WARN_EVERY_MINUTES after; at
@@ -184,19 +184,20 @@ def totals(now, live=None):
 
 def block_reason(now, today_seconds, week_seconds):
     """(headline, detail) if games are blocked right now, else None."""
-    if now.hour < GAMES_ALLOWED_FROM_HOUR:
-        return ("Games are blocked until 2:00 PM",
-                f"Every game is blocked from midnight until {_clock(datetime.combine(now.date(), dtime(GAMES_ALLOWED_FROM_HOUR)))}, "
-                f"every day. Mornings are for work.")
+    if now.hour < FREE_TIME_FROM_HOUR:
+        cutoff = _clock(datetime.combine(now.date(), dtime(FREE_TIME_FROM_HOUR)))
+        return (f"Games are blocked until {cutoff}",
+                f"Every game is blocked from midnight until {cutoff}, every day. Mornings are for work.")
     if week_seconds >= GAME_WEEKLY_LIMIT_HOURS * 3600:
         next_week = week_start(now.date()) + timedelta(weeks=1)
         return ("This week's game time is used up",
                 f"{format_hm(week_seconds)} of games this week (the limit is {GAME_WEEKLY_LIMIT_HOURS}h). Games are "
-                f"blocked until the week is over: {next_week:%a} {next_week.month}/{next_week.day}, after 2 PM.")
+                f"blocked until the week is over: {next_week:%a} {next_week.month}/{next_week.day}, after "
+                f"{allowed_from_label()}.")
     if today_seconds >= GAME_DAILY_LIMIT_HOURS * 3600:
         return ("Today's game time is used up",
                 f"{format_hm(today_seconds)} of games today (the limit is {GAME_DAILY_LIMIT_HOURS}h). Games are "
-                f"blocked until midnight, and then until 2 PM.")
+                f"blocked until midnight, and then until {allowed_from_label()}.")
     return None
 
 
@@ -207,7 +208,7 @@ def next_cutoff(now, today_seconds, week_seconds):
     options = [
         (GAME_DAILY_LIMIT_HOURS * 3600 - today_seconds, "daily", "today's game time is used up"),
         (GAME_WEEKLY_LIMIT_HOURS * 3600 - week_seconds, "weekly", "this week's game time is used up"),
-        ((midnight - now).total_seconds(), "midnight", "games are blocked from midnight until 2 PM"),
+        ((midnight - now).total_seconds(), "midnight", f"games are blocked from midnight until {allowed_from_label()}"),
     ]
     return min(options, key=lambda o: o[0])
 
@@ -222,7 +223,7 @@ def status(now=None):
 
 
 def allowed_from_label():
-    return f"{GAMES_ALLOWED_FROM_HOUR % 12 or 12} {'AM' if GAMES_ALLOWED_FROM_HOUR < 12 else 'PM'}"
+    return f"{FREE_TIME_FROM_HOUR % 12 or 12} {'AM' if FREE_TIME_FROM_HOUR < 12 else 'PM'}"
 
 
 def rules_text():

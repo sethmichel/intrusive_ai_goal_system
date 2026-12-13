@@ -200,8 +200,8 @@ check("one violation each", len(keys(f"{PC.KEY_PREFIX}schedule-")) == 1 and len(
 print("    text:", next(v["text"] for v in Violations.merged_state()["violations"]
                         if v["key"].startswith(f"{PC.KEY_PREFIX}schedule-")))
 c = PC.find_check(weekly_id)
-check("new schedule starts on the change day's week", PC.current_period(c, date(2026, 12, 21))[:2] ==
-      (date(2026, 12, 20), date(2027, 1, 2)), PC.current_period(c, date(2026, 12, 21)))
+check("new schedule starts on the change day's week", PC.current_period(c, datetime(2026, 12, 21, 12, 0))[:2] ==
+      (date(2026, 12, 20), date(2027, 1, 2)), PC.current_period(c, datetime(2026, 12, 21, 12, 0)))
 PC.edit_check(daily_id, prompt=PROMPT + " Beta edit.", now=datetime(2026, 12, 12, 9))  # in beta: free
 PC.judge(datetime(2026, 12, 21, 12, 10))
 check("a change in beta isn't reported", not any(k.endswith(PC.find_check(daily_id)["edits"][0][0]["id"])
@@ -290,8 +290,113 @@ print("reminders")
 now = datetime(2026, 12, 22, 14)  # check #1's period: Sun 12/20 - Sat 1/2, nothing sent
 check("no reminder 11 days early", not any(r[0]["id"] == weekly_id for r in PC.reminders(now)))
 r = [x for x in PC.reminders(datetime(2027, 1, 2, 18, 30)) if x[0]["id"] == weekly_id]
-check("5.5 hours left -> the 6-hour mark", r and r[0][2] == 6, r)
+check("5.5 hours left -> still the day-before (24-hour) mark", r and r[0][2] == 24, r)
+r = [x for x in PC.reminders(datetime(2027, 1, 2, 22, 30)) if x[0]["id"] == weekly_id]
+check("1.5 hours left -> the 2-hour mark", r and r[0][2] == 2, r)
 print("    line:", PC.describe_need(r[0][0], r[0][1], datetime(2027, 1, 2, 18, 30)))
+
+print("due times")
+for typed, want in (("4pm", "16:00"), ("4:30 PM", "16:30"), ("16:30", "16:30"), ("9 am", "09:00"),
+                    ("12pm", "12:00"), ("1:30 a.m.", "01:30"), ("", None), ("midnight", None)):
+    try:
+        got = PC.parse_due_time(typed)
+    except ValueError as e:
+        got = e
+    check(f"due time {typed!r} -> {want}", got == want, got)
+for typed in ("12am", "0:00", "25:00", "13pm", "soon"):
+    try:
+        PC.parse_due_time(typed)
+        check(f"due time {typed!r} refused", False)
+    except ValueError:
+        check(f"due time {typed!r} refused", True)
+check("describe 16:30 / none", PC.describe_due_time("16:30") == "4:30 PM" and PC.describe_due_time(None) == "midnight")
+
+
+def violation(key):
+    return next((v for v in Violations.merged_state().get("violations", []) if v["key"] == key), None)
+
+
+def new_check(name, schedule, made, due, beta=False):
+    return PC.create_check(name, schedule, beta, PROMPT, photo(made - timedelta(days=1)),
+                           photo(made - timedelta(days=1)), made, due_time=due)
+
+
+mon = datetime(2027, 1, 4, 10, 0)  # Monday
+DAILY = {"unit": "day", "every": 1, "times": 1}
+daily_due = new_check("Example daily due", DAILY, mon, "16:00")
+c = PC.find_check(daily_due)
+st = PC.status(c, datetime(2027, 1, 4, 12, 0))
+check("daily due 4 PM: next photo due today 4 PM", st["act_by"] == datetime(2027, 1, 4, 16, 0) and
+      st["deadline"] == st["act_by"], st["act_by"])
+check("after 4 PM the current period is tomorrow", PC.status(c, datetime(2027, 1, 4, 17, 0))["first"] ==
+      date(2027, 1, 5))
+status_, message = PC.submit_photo(daily_due, photo(datetime(2027, 1, 4, 16, 30)), datetime(2027, 1, 4, 16, 40),
+                                   check_fn=passes)
+check("a photo taken after the due time doesn't count for that day", status_ == "error", message)
+key = PC.period_key(c, date(2027, 1, 4), date(2027, 1, 4))
+PC.judge(datetime(2027, 1, 4, 16, 3))
+check("not judged until the judge delay after the due time", violation(key) is None)
+PC.judge(datetime(2027, 1, 4, 16, 6))
+v = violation(key)
+check("missed at 4 PM: judged at 4 PM, not midnight", v is not None and v["occurred_at"] == "2027-01-04T16:00:00", v)
+check("a 4 PM miss goes in the next morning's report", v is not None and v["due_at"] == "2027-01-05T09:00:00", v)
+status_, _ = PC.submit_photo(daily_due, photo(datetime(2027, 1, 5, 9, 0)), datetime(2027, 1, 5, 9, 10),
+                             check_fn=passes)
+PC.judge(datetime(2027, 1, 5, 16, 10))
+check("a photo before the due time: no violation", status_ == PC.APPROVED and
+      violation(PC.period_key(c, date(2027, 1, 5), date(2027, 1, 5))) is None)
+
+morning = new_check("Example morning due", DAILY, mon, "07:00")
+c = PC.find_check(morning)
+check("made after today's due time: the first period is tomorrow",
+      PC.first_period(PC.make_schedule("day", 1, 1), "07:00", mon) == (date(2027, 1, 5), date(2027, 1, 5)) and
+      PC.status(c, mon)["first"] == date(2027, 1, 5))
+PC.judge(datetime(2027, 1, 5, 7, 6))
+check("...and today isn't judged", violation(PC.period_key(c, date(2027, 1, 4), date(2027, 1, 4))) is None)
+v = violation(PC.period_key(c, date(2027, 1, 5), date(2027, 1, 5)))
+check("a 7 AM miss goes in that same morning's 9 AM report", v is not None and v["due_at"] == "2027-01-05T09:00:00",
+      v)
+
+print("due time reminders")
+c = PC.find_check(daily_due)
+
+
+def level(cid, at):
+    return next((r[2] for r in PC.reminders(at) if r[0]["id"] == cid), "none")
+
+
+check("daily, due 4 PM: nothing at 2.5 hours left", level(daily_due, datetime(2027, 1, 6, 13, 30)) == "none")
+check("daily, due 4 PM: the 2-hour reminder", level(daily_due, datetime(2027, 1, 6, 14, 30)) == 2)
+check("daily: never a day-before reminder", level(daily_due, datetime(2027, 1, 6, 0, 30)) == "none")
+late = new_check("Example late night", DAILY, mon, "01:30")
+check("daily due 1:30 AM: no 2-hour reminder (it would be the day before)",
+      level(late, datetime(2027, 1, 6, 0, 30)) == "none" and level(late, datetime(2027, 1, 5, 23, 45)) == "none")
+weekly_due = new_check("Example weekly due", WEEKLY, mon, "16:00")
+check("weekly due Sat 4 PM: the day-before reminder on Friday",
+      level(weekly_due, datetime(2027, 1, 8, 17, 0)) == 24 and level(weekly_due, datetime(2027, 1, 8, 15, 0)) == "none")
+check("weekly due Sat 4 PM: the 2-hour reminder", level(weekly_due, datetime(2027, 1, 9, 14, 30)) == 2)
+twice = new_check("Example twice due", {"unit": "week", "every": 1, "times": 2}, mon, "16:00")
+st = PC.status(PC.find_check(twice), datetime(2027, 1, 5, 12, 0))
+check("2 photos left: the first is due Friday midnight, not at the due time",
+      st["act_by"] == datetime(2027, 1, 9, 0, 0) and st["deadline"] == datetime(2027, 1, 9, 16, 0), st["act_by"])
+
+print("changing the due time")
+changes = PC.edit_check(daily_due, due_time="20:00", now=datetime(2027, 1, 6, 12, 0))
+c = PC.find_check(daily_due)
+check("out of beta: changing the due time costs", changes == ["due_time"], changes)
+check("the period it's changed in keeps its old due time",
+      PC.deadline(c, date(2027, 1, 6), date(2027, 1, 6)) == datetime(2027, 1, 6, 16, 0))
+check("the next period has the new one", PC.deadline(c, date(2027, 1, 7), date(2027, 1, 7)) ==
+      datetime(2027, 1, 7, 20, 0))
+PC.judge(datetime(2027, 1, 6, 16, 6))
+found = [v for v in Violations.merged_state()["violations"] if v["key"].startswith(PC.KEY_PREFIX + "due-time-")]
+check("a due time change is a violation", len(found) == 1 and "from 4:00 PM to 8:00 PM" in found[0]["text"], found)
+changes = PC.edit_check(daily_due, due_time=None, now=datetime(2027, 1, 6, 13, 0))
+check("back to midnight is a change too", changes == ["due_time"] and PC.find_check(daily_due)["due_time"] is None)
+beta_due = new_check("Example beta due", DAILY, mon, None, beta=True)
+check("in beta: a due time change is free", PC.edit_check(beta_due, due_time="18:00", now=mon + timedelta(hours=1))
+      == [])
+check("old checks without a due time: midnight", PC.find_check(weekly_id)["due_time"] is None)
 
 print("the rules text has no gaps")
 text = PC.rules_text()
