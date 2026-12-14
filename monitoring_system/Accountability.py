@@ -16,7 +16,8 @@ import Update_Window
 import Violations
 import Work_Goals
 from App_Log import log
-from Config import (DIGEST_HOUR, DRIVE_WARNING_REPEAT_SECONDS, REPORT_PROBLEM_WARNING_MINUTES_BEFORE,
+from Config import (DIGEST_HOUR, DRIVE_UP_BEFORE_REPORT_SECONDS, DRIVE_WARNING_REPEAT_SECONDS,
+                    REPORT_PROBLEM_WARNING_MINUTES_BEFORE, REPORT_SYNC_SECONDS,
                     SUBGOAL_REMINDER_SECONDS, SYNC_STATUS_SECONDS, VISION_RETRY_SECONDS)
 from Gui_Launcher import open_gui
 from Push_Notifier import notify
@@ -38,7 +39,9 @@ the tracker's side of v1.6's accountability rules, run from Computer_Tracker.py:
       4. re-asks Claude about photos it couldn't check yet (this machine's), and once an hour deletes example
          photos no check uses anymore (Photo_Checks.cleanup)
       5. sends the friend's report when it's due (Violations.send_due_report); shortly before, warns you (popup +
-         phone push) if it can't be sent because the friend's Discord id or the bot token is missing
+         phone push) if it can't be sent because the friend's Discord id or the bot token is missing. With sync on
+         it waits until Google Drive has been running for a minute (Sync.drive_ready), and a popup stays up while
+         it's sent and a minute after (_send_report), so the other machine doesn't send it again
       6. keeps the PC awake around the report time until the report is done (Report_Wake.tick, also at the start
          of every run: a PC that woke itself up for the report goes back to sleep after ~2 minutes otherwise)
 Two machines (Sync.py): every run also writes this machine's status.json (at most every SYNC_STATUS_SECONDS)
@@ -67,6 +70,7 @@ class Accountability:
         self._last_sync_check = None
         self._judging = None  # whether this machine judged last time (logged when it changes)
         self._last_drive_warning = None
+        self._waiting_for_drive = False  # whether the report is held back for Google Drive (logged once)
         self._last_cleanup = None
         self.alarm = Alarm.AlarmBot()
         Violations.set_listener(self._on_violation)
@@ -154,19 +158,43 @@ class Accountability:
                     log(f"WARNING: photo check cleanup failed:\n{traceback.format_exc()}")
             self._sync_checks(now)
             self._drive_check(now)
+            drive_ready = Sync.drive_ready(now)  # every run: it counts how long Drive has been up
             if judging:
                 self._report_problem_check(now)
                 try:  # Claude's addition: ask you on Discord before 9 AM, read your yes/no (AI_Addition.py)
                     AI_Addition.tick(now, lambda: Violations.preview_report(now), Violations.report_sent)
                 except Exception:
                     log(f"WARNING: Claude's addition check failed:\n{traceback.format_exc()}")
-                Violations.send_due_report(now)
+                self._send_report(now, drive_ready)
             self._report_wake(now, judged=judging)
             self.alarm.back_to_sleep(datetime.now())  # last: the PC may be asleep after this line
         except Exception:
             log(f"WARNING: accountability check failed:\n{traceback.format_exc()}")
         finally:
             self._running.release()
+
+    def _send_report(self, now, drive_ready):
+        if not drive_ready:
+            if not self._waiting_for_drive:
+                self._waiting_for_drive = True
+                log(f"the friend's report isn't sent before Google Drive has been running for "
+                    f"{DRIVE_UP_BEFORE_REPORT_SECONDS} seconds")
+            return
+        self._waiting_for_drive = False
+        popup = self._report_progress if Sync.enabled() else None  # sync off: no other machine to send it again
+        try:
+            Violations.send_due_report(now, on_progress=popup)
+        except Exception:
+            self.ui.call(self.ui.close_report_sending)  # it can't be closed by hand
+            raise
+
+    def _report_progress(self, stage):
+        if stage == Violations.SENDING:
+            self.ui.call(self.ui.show_report_sending)
+        elif stage == Violations.SENT_OUT:
+            self.ui.call(self.ui.report_sent, REPORT_SYNC_SECONDS)
+        else:
+            self.ui.call(self.ui.close_report_sending)
 
     def _report_wake(self, now, judged):
         try:  # keep the PC awake (it may have woken itself up) until the friend's report is done (Report_Wake.py)
@@ -201,7 +229,7 @@ class Accountability:
         self._last_drive_warning = time.monotonic()
         text = ("Google Drive for desktop isn't running on this computer, so its activity tracker data (work time, "
                 "goals, photo checks, violations) isn't syncing with your other computer. Start Google Drive. "
-                "Nothing is lost: it syncs once Drive is back.")
+                "Nothing is lost: it syncs once Drive is back. Your friend's report isn't sent from here until then either.")
         log("sync: Google Drive for desktop isn't running; warned")
         notify(text)
         self.ui.call(self.ui.show_message, "Google Drive isn't running", text)

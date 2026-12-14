@@ -7,7 +7,7 @@ from ctypes import wintypes
 low-level Windows window-tracking logic: it uses ctypes to call Win32 APIs (GetForegroundWindow, QueryFullProcessImageNameW, etc.)
 to get the current foreground process name/title, and has helpers is_browser() / is_new_tab_url() to classify browsers and filter
 out new-tab pages. Also seconds_since_last_input() (GetLastInputInfo: any key press, mouse move or click) for work mode's
-inactivity check, and is_windows_app() for work mode's "Windows itself is always allowed" rule.
+inactivity check, is_locked() for the morning work mode push (Work_Push.py), and is_windows_app() for work mode's "Windows itself is always allowed" rule.
 '''
 
 
@@ -105,6 +105,38 @@ def seconds_since_last_input():
         return 0.0  # can't tell -> assume someone's there rather than falsely pausing work mode
     # both are 32-bit millisecond tick counts; the mask keeps the difference right across the 49-day wrap
     return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
+
+
+class _WTSINFOEX(ctypes.Structure):  # the start of WTSINFOEXW (level 1); the rest isn't needed
+    _fields_ = [("Level", wintypes.DWORD), ("_padding", wintypes.DWORD), ("SessionId", wintypes.ULONG),
+                ("SessionState", ctypes.c_int), ("SessionFlags", wintypes.LONG)]
+
+
+_WTS_CURRENT_SESSION = 0xFFFFFFFF
+_WTS_SESSION_INFO_EX = 25
+_WTS_LOCKED = 0  # SessionFlags: 0 locked, 1 unlocked, -1 unknown
+_WTS_UNLOCKED = 1
+_wtsapi32 = ctypes.WinDLL("wtsapi32")
+_wtsapi32.WTSQuerySessionInformationW.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                                                  ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+_wtsapi32.WTSQuerySessionInformationW.restype = wintypes.BOOL
+_wtsapi32.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+_wtsapi32.WTSFreeMemory.restype = None
+
+
+def is_locked():
+    """Whether this Windows session is locked (the sign-in screen), or None if Windows won't say."""
+    buffer, size = ctypes.c_void_p(), wintypes.DWORD()
+    if not _wtsapi32.WTSQuerySessionInformationW(None, _WTS_CURRENT_SESSION, _WTS_SESSION_INFO_EX,
+                                                 ctypes.byref(buffer), ctypes.byref(size)):
+        return None
+    try:
+        if size.value < ctypes.sizeof(_WTSINFOEX):
+            return None
+        flags = ctypes.cast(buffer, ctypes.POINTER(_WTSINFOEX)).contents.SessionFlags
+    finally:
+        _wtsapi32.WTSFreeMemory(buffer)
+    return {_WTS_LOCKED: True, _WTS_UNLOCKED: False}.get(flags)
 
 
 def is_windows_app(exe_path):

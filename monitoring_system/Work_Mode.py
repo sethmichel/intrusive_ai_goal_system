@@ -251,6 +251,36 @@ def logged_seconds_by_day(sync_name, local_path, cache, live=None):
         return totals
 
 
+def session_seconds_since(since, live=None):
+    """{(machine, session): counted seconds} of every session's time from `since` on, every machine's log (finished
+    stretches) plus `live` = (session, start, now), this machine's stretch that's still running."""
+    totals = {}
+
+    def add(device, session, start, end):
+        seconds = (end - max(start, since)).total_seconds()
+        if seconds > 0:
+            totals[(device, session)] = totals.get((device, session), 0.0) + seconds
+
+    for device, path in Sync.all_paths(Sync.TIME_LOG, LOCAL_TIME_LOG_PATH):
+        try:
+            with open(path, "r", newline="", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    start, end = _parse(row.get("start")), _parse(row.get("end"))
+                    try:
+                        seconds = float(row["seconds"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if (start is None or end is None
+                            or abs((end - start).total_seconds() - seconds) > PEER_ROW_TOLERANCE_SECONDS):
+                        continue  # a half-downloaded last row
+                    add(device, row.get("session") or "", start, end)
+        except (OSError, UnicodeDecodeError, csv.Error):
+            continue
+    if live is not None:
+        add(Sync.DEVICE, *live)
+    return totals
+
+
 def _load_state():
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:
@@ -278,6 +308,7 @@ class WorkMode:
         self._camera_problem = None   # dict while the "fix the camera" countdown is up
         self._gui_pids = {}           # GUI process id -> last time it checked in
         self._listener = None         # fn(event, now, idle_since) for "paused" / "resumed" / "ended" (Pomodoro.py)
+        self._stop_note = None        # fn() -> extra text for the friction window, or None (Work_Push.py)
         self._browser_check = None    # fn() -> why a browser's extension blocks work mode, or None (Browser_Guard.py)
         self._reset_activity(datetime.now())
         self._last_state_save = datetime.now()
@@ -286,6 +317,21 @@ class WorkMode:
         """fn() returns why work mode can't start or resume (a browser without a working extension is open), or
         None. Browser_Guard.start_problem."""
         self._browser_check = fn
+
+    def set_stop_note(self, fn):
+        """fn() returns what else the friction window should say before you end work mode, or None.
+        Work_Push.stop_note."""
+        self._stop_note = fn
+
+    def _stop_note_text(self):
+        """Call without holding the lock: the note's side has its own and calls back in here."""
+        if self._stop_note is None:
+            return None
+        try:
+            return self._stop_note()
+        except Exception:  # a bug there must never keep work mode from ending
+            log(f"WARNING: the end work mode note failed:\n{traceback.format_exc()}")
+            return None
 
     def _browser_problem(self):
         if self._browser_check is None:
@@ -483,7 +529,8 @@ class WorkMode:
                 return False, "Work mode is off."
             now = datetime.now()
             today_seconds, session_seconds = self._today_seconds(now), self._session_seconds(now)
-        self.ui.call(self.ui.show_friction, today_seconds, session_seconds, self.confirm_stop)
+        self.ui.call(self.ui.show_friction, today_seconds, session_seconds, self.confirm_stop, None,
+                     self._stop_note_text())
         return True, ""
 
     def confirm_stop(self):
@@ -509,7 +556,8 @@ class WorkMode:
                 today_seconds, session_seconds = self._today_seconds(now), self._session_seconds(now)
         if not skip_wait:
             return self.request_stop()
-        self.ui.call(self.ui.show_friction, today_seconds, session_seconds, self._confirm_stop_from_pause, 0)
+        self.ui.call(self.ui.show_friction, today_seconds, session_seconds, self._confirm_stop_from_pause, 0,
+                     self._stop_note_text())
         return True, ""
 
     def _confirm_stop_from_pause(self):
@@ -776,6 +824,17 @@ class WorkMode:
         """On, or starting (its camera check is running)."""
         with self._lock:
             return bool(self._state.get("active")) or self._starting
+
+    def current_session(self):
+        """The running session's id (paused included), or None."""
+        with self._lock:
+            return self._state.get("session") if self._state.get("active") else None
+
+    def live_stretch(self, now):
+        """(session, start, now) of the counted stretch running right now, or None (off or paused)."""
+        with self._lock:
+            start = _parse(self._state.get("segment_start")) if self._state.get("active") else None
+            return (self._state.get("session", ""), start, now) if start else None
 
     def status(self):
         now = datetime.now()

@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 
 '''
 reads Windows' event log (wevtutil, no admin needed for the System and Application logs) for Run_Guard.py:
-did the PC shut down / sign out / lose power, or keep running, after the tracker stopped?
+did the PC shut down / sign out / lose power, or keep running, after the tracker stopped? And (v1.8) for
+Work_Push.py: when was the PC first unlocked or signed in to?
 
 Times in and out are Unix epoch seconds (the log itself is in UTC). Every function raises EventLogError if
 the log can't be read.
@@ -17,6 +18,8 @@ What's looked for (event id + provider, since ids alone collide between provider
   boots         Kernel-Boot 27 (every boot, Fast Startup included), Kernel-General 12, EventLog 6005,
                 EventLog 6008 (the last shutdown was unexpected), Kernel-Power 41 (rebooted without a clean shutdown)
   sign-ins      Winlogon 7001 (a user signed in; the tracker starts at sign-in)
+  unlocks       Winlogon 811 in its own log (Microsoft-Windows-Winlogon/Operational) with notification event 5;
+                4 is a lock. (Security 4800/4801, the documented ones, need admin and auditing turned on.)
   activity      any event at all in System or Application: proof the PC was on at that moment (both logs see
                 dozens of events an hour) -- unless it was asleep then, see below
   crashes       Application Error 1000 / Application Hang 1002 naming the tracker's process id
@@ -44,6 +47,9 @@ BOOT = {
     ("EventLog", 6008), ("Microsoft-Windows-Kernel-Power", 41),
 }
 LOGON = {("Microsoft-Windows-Winlogon", 7001)}
+WINLOGON_LOG = "Microsoft-Windows-Winlogon/Operational"
+WINLOGON_NOTIFICATION = 811
+UNLOCKED = "5"  # what Winlogon told its subscribers
 CRASH = {("Application Error", 1000), ("Application Hang", 1002)}
 SLEEP_START = {("Microsoft-Windows-Kernel-Power", 506), ("Microsoft-Windows-Kernel-Power", 42)}
 SLEEP_END = {("Microsoft-Windows-Kernel-Power", 507), ("Microsoft-Windows-Kernel-Power", 107)}
@@ -127,6 +133,18 @@ def first_boot(after, before):
 def first_logon(after, before):
     """Epoch of the first sign-in in [after, before], or None."""
     return _first_of(LOGON, after, before)
+
+
+def first_unlock(after, before):
+    """Epoch of the first unlock or sign-in in [after, before], or None."""
+    if after >= before:
+        return None
+    times = [event.time for event in query(WINLOGON_LOG, after, before, {WINLOGON_NOTIFICATION})
+             if event.data and event.data[0] == UNLOCKED]
+    logon = first_logon(after, before)
+    if logon is not None:
+        times.append(logon)
+    return min(times) if times else None
 
 
 def first_activity(after, before):

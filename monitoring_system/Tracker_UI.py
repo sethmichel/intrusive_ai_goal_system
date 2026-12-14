@@ -21,6 +21,10 @@ its own process and can be closed any time):
   - friction window: the only way to end work mode. Shows today's and this session's work mode time as of
     opening, and its "End work mode" button unlocks after WORK_MODE_STOP_DELAY_SECONDS.
   - paused window (nobody at the computer), camera-problem countdown, and plain message popups.
+  - work mode push (Work_Push.py): a window in the corner without a title bar, so it can't be closed, minimized or
+    moved; every show_work_push() call puts it back on top (or makes it again) without taking the keyboard focus.
+  - the friend's report being sent (show_report_sending): can't be closed, and stays up for a minute after it's sent,
+    so you leave the computer on while Google Drive syncs.
   - popups with buttons (show_choice) and a file picker (ask_open_file), for the photo check reminders and
     the "set your next subgoal" reminder (Accountability.py).
 
@@ -80,6 +84,26 @@ def monitor_rects():
     return [rect for rect, _ in rects] or [(0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))]
 
 
+_SPI_GETWORKAREA = 0x0030
+_SW_SHOWNOACTIVATE = 4
+_HWND_TOPMOST = -1
+_SWP_NOSIZE, _SWP_NOACTIVATE, _SWP_SHOWWINDOW = 0x0001, 0x0010, 0x0040
+_user32 = ctypes.WinDLL("user32")  # our own copy, so these argtypes don't clash with other modules'
+_user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.LPVOID, wintypes.UINT]
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                 wintypes.UINT]
+
+
+def work_area():
+    """(left, top, right, bottom) of the primary monitor without the taskbar."""
+    rect = _RECT()
+    if _user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+        return rect.left, rect.top, rect.right, rect.bottom
+    x, y, width, height = monitor_rects()[0]
+    return x, y, x + width, y + height
+
+
 class TrackerUI:
     def __init__(self):
         self._queue = queue.Queue()
@@ -95,6 +119,10 @@ class TrackerUI:
         self._paused_text = None
         self._camera = None
         self._camera_text = None
+        self._work_push = None
+        self._work_push_text = None
+        self._report = None
+        self._report_status = None
         self._choices = {}  # key -> (window, text label) for show_choice()
 
     # ── threading ──
@@ -225,10 +253,10 @@ class TrackerUI:
 
     # ── friction window ──
 
-    def show_friction(self, today_seconds, session_seconds, on_confirm, delay_seconds=None):
+    def show_friction(self, today_seconds, session_seconds, on_confirm, delay_seconds=None, note=None):
         """delay_seconds: how long until "End work mode" unlocks (default WORK_MODE_STOP_DELAY_SECONDS; 0 from
         the paused window when nobody was at the computer). Asked for a shorter wait while one is already open:
-        that one is replaced."""
+        that one is replaced. note: one more paragraph, in red (Work_Push.py: this morning's session isn't done)."""
         delay = WORK_MODE_STOP_DELAY_SECONDS if delay_seconds is None else delay_seconds
         if self._friction is not None:
             if time.monotonic() + delay < self._friction_unlock_at:
@@ -242,6 +270,8 @@ class TrackerUI:
         self._label(win, f"Today's work mode time: {format_duration(today_seconds)}", size=12)
         self._label(win, f"This session: {format_duration(session_seconds)}", size=12)
         self._label(win, "(as of when this window opened)", color=TEXT_MUTED)
+        if note:
+            self._label(win, note, bold=True, color=WARN)
         buttons = tk.Frame(win, bg=WINDOW_BG)
         buttons.pack(fill="x", pady=(8, 0))
         confirm = tk.Button(buttons, state="disabled", padx=12, pady=4,
@@ -334,6 +364,73 @@ class TrackerUI:
         self._close_friction()
         self.close_paused()
         self.close_camera_problem()
+
+    # ── enter work mode: stays in the corner (Work_Push.py) ──
+
+    def show_work_push(self, title, text, on_open):
+        """Called again every few seconds while it should be up: makes it if it's gone, else puts it back on top and
+        back in its place, unhidden, without taking the focus from what you're typing in."""
+        win = self._work_push
+        if win is None or not win.winfo_exists():
+            win = self._work_push = tk.Toplevel(self.root, bg=WARN, padx=4, pady=4)
+            win.withdraw()
+            win.overrideredirect(True)
+            win.protocol("WM_DELETE_WINDOW", lambda: None)
+            win.attributes("-topmost", True)
+            body = tk.Frame(win, bg=WINDOW_BG, padx=20, pady=14)
+            body.pack()
+            self._label(body, title, size=16, bold=True, color=WARN, wrap=340)
+            self._work_push_text = self._label(body, text, wrap=340)
+            tk.Button(body, text="Open the app", padx=12, pady=4, command=on_open).pack(anchor="w", pady=(4, 0))
+            win.update_idletasks()
+            win.deiconify()
+        else:
+            self._work_push_text.configure(text=text)
+        win.update_idletasks()
+        _, _, right, bottom = work_area()
+        hwnd = int(win.wm_frame(), 16)
+        _user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
+        _user32.SetWindowPos(hwnd, _HWND_TOPMOST, right - win.winfo_reqwidth() - 16,
+                             bottom - win.winfo_reqheight() - 16, 0, 0,
+                             _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
+
+    def close_work_push(self):
+        self._destroy(self._work_push)
+        self._work_push = self._work_push_text = None
+
+    # ── the friend's report is being sent (Accountability.py) ──
+
+    def show_report_sending(self):
+        self.close_report_sending()
+        win = self._report = self._popup("Friend's report", closable=False)
+        self._label(win, "Leave this computer on for a minute", size=16, bold=True)
+        self._label(win, "Google Drive can take a minute or so to sync. If you close this computer and open your other "
+                         "one before it has synced, your friend might get the report twice.")
+        self._report_status = self._label(win, "Sending your friend's report…", bold=True)
+        self._show_centered(win)
+
+    def report_sent(self, seconds):
+        """It's out: the window stays up for `seconds` more, then closes itself."""
+        win = self._report
+        if win is None:
+            return
+        until = time.monotonic() + seconds
+
+        def countdown():
+            if self._report is not win:
+                return
+            left = int(until - time.monotonic() + 0.999)
+            if left <= 0:
+                self.close_report_sending()
+                return
+            self._report_status.configure(text=f"The report was sent. This closes in {left // 60}:{left % 60:02d}.")
+            win.after(250, countdown)
+
+        countdown()
+
+    def close_report_sending(self):
+        self._destroy(self._report)
+        self._report = self._report_status = None
 
     # ── plain message ──
 

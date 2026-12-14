@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 from App_Log import log
 from Config import (
+    DRIVE_UP_BEFORE_REPORT_SECONDS,
     ACCOUNTABILITY_DIR,
     INTERNET_CHECK_HOST,
     PEER_ALIVE_FRESH_SECONDS,
@@ -65,7 +66,8 @@ The other machine's file can be missing, half-downloaded or malformed: then its 
 Who does what: the shared judges (work goals, photo checks, long-term goal 1) and the friend's report run only on the
 "lead" machine (is_lead): the PC while it's alive (status written within PEER_ALIVE_FRESH_SECONDS), otherwise
 the laptop; a machine alone is always the lead. A machine that just started or woke up first waits
-REPORT_STARTUP_WAIT_SECONDS (settled()), so Drive can bring the other machine's newest files. Kill detection,
+REPORT_STARTUP_WAIT_SECONDS (settled()), so Drive can bring the other machine's newest files. The report also waits
+until Google Drive has been running for DRIVE_UP_BEFORE_REPORT_SECONDS (drive_ready()). Kill detection,
 update windows and the sync checks (Sync_Checks.py) run on each machine for itself.
 '''
 
@@ -92,6 +94,7 @@ YOUTUBE_TIME = "youtube_time.csv"  # v1.8: YouTube in front before the freedom c
 PHOTO_CHECKS = "photo_checks_SECRETS.json"
 PHOTO_CHECK_SUBMISSIONS = "photo_check_submissions_SECRETS.json"
 PHOTO_CHECK_SAMPLES = "photo_check_samples_SECRETS"
+FIRST_LOGINS = "first_logins.json"  # v1.8: the first login of each day (Work_Push.py)
 ALARM = "alarm.json"  # v1.8: which check the wake-up alarm is linked to, and every alarm time (Alarm_Times.py)
 STATUS_DAYS_KEPT = 120
 
@@ -234,6 +237,7 @@ def _parse(text):
 
 _last_status_write = None
 _settle_from = None  # when this machine last started or woke up (mark_started)
+_drive_up_since = None  # since when Google Drive was seen running at every check (drive_ready)
 
 
 def write_status(now, force=False):
@@ -294,8 +298,9 @@ def is_lead(now):
 
 def mark_started(now):
     """The tracker started or the machine woke up: wait REPORT_STARTUP_WAIT_SECONDS before judging/sending."""
-    global _settle_from, _last_status_write
+    global _settle_from, _last_status_write, _drive_up_since
     _settle_from = now
+    _drive_up_since = None  # Drive was frozen too
     _last_status_write = None  # tell the other machine right away
 
 
@@ -316,6 +321,21 @@ def drive_running():
     """Whether Google Drive for desktop is running (a process list snapshot, no admin)."""
     names = running_process_names()
     return names is None or DRIVE_PROCESS in names  # can't tell: don't hold it against anyone
+
+
+def drive_ready(now):
+    """Whether Google Drive has been running for DRIVE_UP_BEFORE_REPORT_SECONDS, so the report may be sent. Called at
+    every accountability check: the time counts from the first check that saw Drive running (since the start or the
+    last wake). Always true with sync off. (Running doesn't prove it finished syncing; that can't be seen.)"""
+    global _drive_up_since
+    if not enabled():
+        return True
+    if not drive_running():
+        _drive_up_since = None
+        return False
+    if _drive_up_since is None or _drive_up_since > now:
+        _drive_up_since = now
+    return (now - _drive_up_since).total_seconds() >= DRIVE_UP_BEFORE_REPORT_SECONDS
 
 
 def online(timeout=5):

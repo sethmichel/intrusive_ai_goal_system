@@ -26,6 +26,8 @@ Rules:
     it's done, about this subgoal (by name), not dated before the subgoal was set. What counts as proof is in
     the goal's own prompt for Claude, "ai_prompt_goal_proof" in the secrets file, which is secret too (it says
     what the goal is about). The image stays wherever it is on the PC; only its path is kept.
+  - v1.8, for now: it can also just be checked off as done in the GUI with no image (check_off; "proof_image" is
+    null and "proof_reason" is CHECKED_OFF_REASON). Stopgap until how subgoals are proven is decided again.
   - Every day from the due date on that it isn't done is a violation (one per day).
   - After a subgoal is done, the next one has to be set within NEXT_SUBGOAL_HOURS (24h); every 24h that passes
     without one is a violation. Before the first subgoal ever, that clock starts when the goal was created (or
@@ -58,6 +60,7 @@ view (plus the change) into this machine's copy.
 
 GOAL_KEY = "long_term_goal_1"
 PROOF_PROMPT_KEY = "ai_prompt_goal_proof"
+CHECKED_OFF_REASON = "Checked off by hand, no image."
 GOAL_LABEL = "long-term goal 1"
 JUDGE_LOOKBACK_DAYS = 60
 MAX_LATE_DAYS = 60  # caps the "no next subgoal" count after a very long gap
@@ -349,20 +352,32 @@ def submit_proof(path, now=None, check=None):
         log(f"{GOAL_LABEL}: subgoal {current['number']} proof not accepted")
         return False, verdict.reason
     proof_copy = _copy_proof(path, current["number"], now)
+    return True, _finish_current(current["number"], now, verdict.reason, str(path), proof_copy)
+
+
+def check_off(number, now=None):
+    """Mark the current subgoal (it has to be subgoal `number`, the one on screen) done without proof. Returns
+    the message to show. Raises ValueError if it isn't the current one anymore."""
+    return _finish_current(number, now or datetime.now(), CHECKED_OFF_REASON)
+
+
+def _finish_current(number, now, reason, proof_image=None, proof_copy=None):
+    """Move current subgoal `number` to the done ones. Returns the message to show."""
     with locked(LOCK_PATH):
         goal = load_goal()
-        if goal is None or goal["current"] is None or goal["current"]["number"] != current["number"]:
-            raise ValueError("The current subgoal changed while the image was being checked.")
-        done = dict(goal["current"], completed_at=now, updated_at=now, proof_image=str(path),
-                    proof_reason=verdict.reason, proof_copy=proof_copy, proof_device=Sync.DEVICE if proof_copy else None)
-        goal["done"].append(done)
+        if goal is None or goal["current"] is None or goal["current"]["number"] != number:
+            raise ValueError("The current subgoal changed in the meantime.")
+        current = goal["current"]
+        goal["done"].append(dict(current, completed_at=now, updated_at=now, proof_image=proof_image,
+                                 proof_reason=reason, proof_copy=proof_copy,
+                                 proof_device=Sync.DEVICE if proof_copy else None))
         goal["current"] = None
         _save_goal(goal, now)
-    log(f"{GOAL_LABEL}: subgoal {current['number']} done")
+    log(f"{GOAL_LABEL}: subgoal {number} done{'' if proof_image else ' (checked off, no image)'}")
     deadline = now + timedelta(hours=NEXT_SUBGOAL_HOURS)
     late = " (after its due date, so the overdue days still count)" if now.date() > current["due_date"] else ""
-    return True, (f"Subgoal {current['number']} is done{late}. {verdict.reason}\n\nSet the next subgoal by "
-                  f"{hour_label(deadline.hour, deadline.minute)} {day_label(deadline.date())}.")
+    return (f"Subgoal {number} is done{late}. {reason}\n\nSet the next subgoal by "
+            f"{hour_label(deadline.hour, deadline.minute)} {day_label(deadline.date())}.")
 
 
 def next_subgoal_deadline(goal, start=None):

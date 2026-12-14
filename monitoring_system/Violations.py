@@ -5,7 +5,7 @@ from datetime import date, datetime, time as dtime, timedelta
 import Discord_Notifier
 import Sync
 from App_Log import log
-from Config import ACCOUNTABILITY_DIR, DIGEST_HOUR, DIGEST_RETRY_SECONDS
+from Config import ACCOUNTABILITY_DIR, DIGEST_HOUR, DIGEST_RETRY_SECONDS, REPORT_SYNC_SECONDS
 from Json_Files import locked, read_json, write_json
 from Push_Notifier import notify_long, send_long_push
 
@@ -54,8 +54,10 @@ File, in this machine's sync folder (Sync.py), or data/accountability/ when sync
 Two machines: each records into its own file; everything reads the merged pool (merged_state): violations by
 key (a key recorded anywhere isn't recorded again; sent anywhere = sent), reports by slot (sent anywhere =
 sent), the earliest tracking_start. A machine that changes a violation found in the other machine's file (sent,
-excused, withdrawn) writes its own copy of it. Only one machine sends the report (Sync.can_judge, checked by
-Accountability.py).
+excused, withdrawn) writes its own copy of it. Only one machine sends the report (Sync.can_judge, and Sync.drive_ready:
+Google Drive has to be running; both checked by Accountability.py). The other one knows it went out once Drive has
+brought it this file, so for REPORT_SYNC_SECONDS after sending (syncing_report) a popup asks you to leave the computer
+on and Report_Wake.py keeps it awake.
 '''
 
 LOCAL_PATH = os.path.join(ACCOUNTABILITY_DIR, "violations.json")
@@ -103,6 +105,8 @@ MAX_KEPT = 1000  # oldest violations are forgotten past this (days older than ~2
 
 _listener = None  # fn(text) the tracker sets to show a popup on the PC when a violation is recorded
 _send_lock = threading.Lock()
+_sent_here_at = None  # when this machine last sent a report (this run)
+SENDING, SENT_OUT, NOT_SENT = "sending", "sent out", "not sent"  # send_due_report's on_progress
 
 
 def _iso(dt):
@@ -299,17 +303,24 @@ def report_sent(slot):
     return bool((merged_state().get("reports", {}).get(slot) or {}).get("sent_at"))
 
 
+def syncing_report(now):
+    """Whether this machine sent a report so recently that Google Drive may still be syncing that (sync on)."""
+    return (Sync.enabled() and _sent_here_at is not None
+            and now < _sent_here_at + timedelta(seconds=REPORT_SYNC_SECONDS))
+
+
 def _send_copy_to_user(text):
     ok, why, _, _ = Discord_Notifier.send_to_user(text)
     return ok, why
 
 
-def send_due_report(now=None, send=None, push=None, send_copy=None):
+def send_due_report(now=None, send=None, push=None, send_copy=None, on_progress=None):
     """Send the friend's report if one is due (see the top of this file). Safe to call any time; the tracker
     calls it every ACCOUNTABILITY_CHECK_SECONDS. Returns True if a report went out. `send`/`push` replace
     Discord_Notifier.send_message / Push_Notifier.send_long_push (tests). v1.8: once the friend has it, the same
     messages (the report, and Claude's addition if it went out), labeled as copies, go to the user on Discord: `send_copy`
-    replaces that (a test that replaces `send` and not `send_copy` sends no copy)."""
+    replaces that (a test that replaces `send` and not `send_copy` sends no copy). on_progress(SENDING) is called right
+    before a report is sent, on_progress(SENT_OUT or NOT_SENT) once the result is saved; not at all if none is due."""
     now = now or datetime.now()
     if send_copy is None:
         send_copy = _send_copy_to_user if send is None else (lambda text: (False, "no copy in tests"))
@@ -318,7 +329,7 @@ def send_due_report(now=None, send=None, push=None, send_copy=None):
     if not _send_lock.acquire(blocking=False):
         return False  # another send is in progress
     try:
-        return _send_due_report(now, send, push, send_copy)
+        return _send_due_report(now, send, push, send_copy, on_progress or (lambda stage: None))
     finally:
         _send_lock.release()
 
@@ -338,7 +349,8 @@ def _recheck(violation, now):
         return violation.get("text")
 
 
-def _send_due_report(now, send, push, send_copy):
+def _send_due_report(now, send, push, send_copy, on_progress):
+    global _sent_here_at
     from Work_Goals import free_pass_days  # here, not at the top: Work_Goals imports this module
     slot = slot_for(now).isoformat()
     withdrawn = []
@@ -391,6 +403,7 @@ def _send_due_report(now, send, push, send_copy):
     if not due:
         return False
 
+    on_progress(SENDING)
     ok, why = send(text)  # outside the lock: the network can take a while
     addition, addition_record = None, None
     if ok:
@@ -435,6 +448,9 @@ def _send_due_report(now, send, push, send_copy):
             state["failure_pushed_on"] = now.date().isoformat()
             push_failure = True
         write_json(PATH, state)
+    if ok:
+        _sent_here_at = datetime.now()
+    on_progress(SENT_OUT if ok else NOT_SENT)
 
     if ok:
         log(f"friend report sent ({len(keys)} violation{'s' if len(keys) != 1 else ''})")

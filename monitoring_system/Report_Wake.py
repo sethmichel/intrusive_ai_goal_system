@@ -19,7 +19,8 @@ Windows puts a PC that woke up on its own back to sleep after about 2 minutes wi
 so the tracker asks it to stay awake (Wake.hold; the screen stays off)
 from shortly before the wake time until the report is done, then lets go and Windows sleeps again. "Done" =
 the machine that sends the report (Sync.can_judge) has judged and tried to send after DIGEST_HOUR:00, and
-today's report went out or there was nothing to send. It gives up REPORT_STAY_AWAKE_MAX_MINUTES after
+today's report went out or there was nothing to send. After this machine sends a report (at any time of the day) it
+holds for REPORT_SYNC_SECONDS more, so Google Drive can tell the other machine (Violations.syncing_report). It gives up REPORT_STAY_AWAKE_MAX_MINUTES after
 DIGEST_HOUR:00 even if Discord keeps failing (the report is retried whenever the PC is awake anyway). Only the
 lead machine holds itself awake (Sync.is_lead); on any other machine, or outside that window, this does nothing.
 
@@ -67,7 +68,9 @@ def tick(now=None, judged=False, set_state=None):
     set_state = set_state or (lambda want: Wake.hold(HOLD_REASON, want))
     with _lock:
         start, end = window(now)
-        if not start <= now < end:
+        if Violations.syncing_report(now):
+            want, why = True, ""
+        elif not start <= now < end:
             want, why = False, "the report window is over" if now >= end else ""
         elif _done_on == now.date():
             want, why = False, ""
@@ -79,6 +82,6 @@ def tick(now=None, judged=False, set_state=None):
         else:
             want, why = True, ""
         if set_state(want):
-            log("keeping the PC awake until the friend's report is done" if want
-                else f"letting the PC sleep again ({why or 'outside the report window'})")
+            log("keeping this computer awake until the friend's report is done" if want
+                else f"letting this computer sleep again ({why or 'outside the report window'})")
     return want

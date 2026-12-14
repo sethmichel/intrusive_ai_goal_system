@@ -364,6 +364,28 @@ def test_subgoals():
           r["done"] == [1] and r["current"] is None, r)
     check("the PC can open the proof image from the laptop's folder", r["proof"], r)
     check("the next subgoal set on the PC is number 2", r["next"] == 2 and r["done_after"] == [1], r)
+    r = w.run("pc", """
+        import Long_Term_Goals
+        try:
+            Long_Term_Goals.check_off(1, datetime(2026, 12, 8, 10)); refused = False
+        except ValueError:
+            refused = True
+        message = Long_Term_Goals.check_off(2, datetime(2026, 12, 8, 10))
+        out(refused=refused, message=message)
+    """)
+    check("only the current subgoal can be checked off", r["refused"] and "Subgoal 2 is done" in r["message"], r)
+    r = w.run("laptop", """
+        import Long_Term_Goals
+        goal = Long_Term_Goals.load_goal()
+        last = goal["done"][-1]
+        out(current=goal["current"], done=[s["number"] for s in goal["done"]], image=last["proof_image"],
+            reason=last["proof_reason"], at=last["completed_at"].isoformat(),
+            next=Long_Term_Goals.next_subgoal_deadline(goal).isoformat())
+    """)
+    check("the laptop sees the subgoal checked off on the PC, with no image", r["current"] is None and r["done"] == [1, 2]
+          and r["image"] is None and r["reason"] == "Checked off by hand, no image.", r)
+    check("checking it off starts the 24 hours for the next one", r["at"] == "2026-12-08T10:00:00"
+          and r["next"] == "2026-12-09T10:00:00", r)
 
 
 def test_violations_and_report():
@@ -449,6 +471,67 @@ def test_lead_and_wait():
         out(lead=Sync.is_lead(datetime(2026, 12, 6, 9)), settled=Sync.settled(datetime(2026, 12, 6, 9)))
     """)
     check("a machine alone always leads and doesn't wait", r["lead"] and r["settled"], r)
+
+
+def test_report_waits_for_drive():
+    print("the report waits for Google Drive, and Drive gets a minute after it")
+    w = World("report_drive")
+    for device in ("pc", "laptop"):
+        w.run(device, "import Sync\nSync.migrate()\nout()")
+    code = """
+        import Accountability, Report_Wake, Sync, Violations
+        class UI:
+            def __init__(self): self.calls = []
+            def __getattr__(self, name): return name
+            def call(self, method, *args): self.calls.append([method, *args])
+        ui = UI()
+        a = Accountability.Accountability(ui, None)
+        sent, ok, running = [], [True], [False]
+        Violations.Discord_Notifier.send_message = lambda t: (ui.calls.append(["SEND"]), sent.append(t), (ok[0], ""))[2]
+        Violations.send_long_push = lambda *x: None
+        Violations._send_copy_to_user = lambda t: (True, "")
+        Sync.drive_running = lambda: running[0]
+        day = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        t = lambda h, m=0, s=0: day + timedelta(hours=h, minutes=m, seconds=s)
+        Violations.record(Violations.WORK, "k1", "text 1", t(0), now=t(0, 5), notify=False)
+        def step(when):
+            a._send_report(when, Sync.drive_ready(when))
+            return len(sent)
+        Sync.mark_started(t(9))
+        steps = [step(t(9, 10))]
+        running[0] = True
+        steps += [step(t(9, 11)), step(t(9, 11, 59))]
+        running[0] = False
+        steps.append(step(t(9, 12)))
+        running[0] = True
+        steps.append(step(t(9, 13)))
+        Sync.mark_started(t(9, 13, 30))
+        steps.append(step(t(9, 14, 10)))
+        ok[0] = False
+        failed = step(t(9, 15, 10)); failed_calls = ui.calls[:]; ui.calls.clear()
+        held_after_failure = Violations.syncing_report(datetime.now())
+        ok[0] = True
+        steps2 = step(t(9, 50)); calls = ui.calls[:]
+        real = datetime.now()
+        holds = [Report_Wake.tick(real + timedelta(seconds=s), set_state=lambda x: False) if s == 5 else
+                 Violations.syncing_report(real + timedelta(seconds=s)) for s in (5, 55, 65)]
+        out(steps=steps, failed=failed, failed_calls=failed_calls, held_after_failure=held_after_failure,
+            total=steps2, calls=calls, holds=holds)
+    """
+    r = w.run("laptop", code)
+    check("not sent while Drive is off, up under a minute, restarted, or just after a wake", r["steps"] == [0] * 6, r)
+    check("sent once Drive has been up for a minute", r["failed"] == 1, r)
+    check("a failed send closes the popup and doesn't hold the computer awake",
+          r["failed_calls"] == [["show_report_sending"], ["SEND"], ["close_report_sending"]]
+          and not r["held_after_failure"], r)
+    check("the popup is up before the send and told to stay a minute after it", r["total"] == 2
+          and r["calls"] == [["show_report_sending"], ["SEND"], ["report_sent", 60]], r)
+    check("the computer is held awake for that minute, then let go", r["holds"] == [True, True, False], r)
+    r = w.run("pc", """
+        import Sync
+        out(ready=Sync.drive_ready(datetime.now()))
+    """, sync=False)
+    check("sync off: Drive isn't needed", r["ready"], r)
 
 
 def test_last_check():
@@ -651,7 +734,7 @@ def test_bad_peer_files():
 def main():
     shutil.rmtree(SCRATCH, ignore_errors=True)
     tests = [test_sync_off, test_locations_file, test_migration, test_work_time, test_goals_rules, test_photo_checks,
-             test_subgoals, test_violations_and_report, test_lead_and_wait, test_last_check, test_synced_late,
+             test_subgoals, test_violations_and_report, test_lead_and_wait, test_report_waits_for_drive, test_last_check, test_synced_late,
              test_went_silent, test_bad_peer_files]
     only = sys.argv[1:]
     for test in tests:

@@ -57,8 +57,8 @@ top bar:
                     and what was missed (monitoring_system/Home_Checklist.py, the same checks as the friend's report).
                     Nothing can be ticked off by hand; clicking a line opens the screen where it's done. Its
                     Alarm button turns the wake-up alarm on / off and links it to a photo check (AlarmDialog, Alarm.py).
-  - Long-Term Goals: long-term goal 1 and its subgoals -- set the next subgoal, send the image that
-                    proves the current one is done (checked by Claude), and the done ones
+  - Long-Term Goals: long-term goal 1 and its subgoals -- set the next subgoal, check the current one off as
+                    done (or send an image that proves it, checked by Claude), and the done ones
                     (monitoring_system/Long_Term_Goals.py). Names come from the goals secrets file and
                     are only ever shown here, at runtime.
   - Monitoring Data: a dropdown (this week / this month / last 14 days); picking an option
@@ -526,8 +526,8 @@ class LongTermGoalsScreen(ttk.Frame):
     """Long-term goal 1: the current subgoal (and proof for it), setting the next one, the done ones."""
 
     RULES = (f"One subgoal at a time. Each is due by 11:59 PM on its due date, at most {SUBGOAL_MAX_DAYS} days after "
-             f"the day it's set, and can't be changed once set. It's done when an image proving it "
-             f"passes Claude's check. Every day it's overdue, and every {NEXT_SUBGOAL_HOURS} "
+             f"the day it's set, and can't be changed once set. It's done when you check it "
+             f"off, or when an image proving it passes Claude's check. Every day it's overdue, and every {NEXT_SUBGOAL_HOURS} "
              f"hours after one is done without the next one set, goes in your friend's 9 AM report.")
 
     def __init__(self, parent, app):
@@ -592,9 +592,14 @@ class LongTermGoalsScreen(ttk.Frame):
                       style=style).grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 8))
             self.proof_button = ttk.Button(self.body, text="Send proof it's done…", command=self._send_proof,
                                            state="disabled" if self.busy else "normal")
-            self.proof_button.grid(row=3, column=0, sticky="w")
-            ttk.Label(self.body, text="an image that proves it's done (a screenshot is fine)",
-                      style="Muted.TLabel").grid(row=3, column=1, columnspan=3, sticky="w", padx=(10, 0))
+            self.proof_button.grid(row=4, column=0, sticky="w")
+            ttk.Label(self.body, text="optional: an image that proves it's done (a screenshot is fine)",
+                      style="Muted.TLabel").grid(row=4, column=1, columnspan=3, sticky="w", padx=(10, 0))
+            self.done_var = tk.BooleanVar(self, value=False)
+            self.done_check = ttk.Checkbutton(self.body, text="It's done", variable=self.done_var,
+                                              command=lambda: self._check_off(current),
+                                              state="disabled" if self.busy else "normal")
+            self.done_check.grid(row=3, column=0, columnspan=4, sticky="w", pady=(0, 8))
         else:
             deadline = Long_Term_Goals.next_subgoal_deadline(goal, Violations.tracking_start())
             if deadline is None:
@@ -663,6 +668,22 @@ class LongTermGoalsScreen(ttk.Frame):
         self._show_message(f"Subgoal set, due {day_label(due)}.")
         self.refresh()
 
+    def _check_off(self, current):
+        if not messagebox.askyesno("Subgoal done", f"Mark subgoal {current['number']} as done?\n\n{current['name']}\n\n"
+                                                   f"It can't be undone. The next subgoal has to be set within "
+                                                   f"{NEXT_SUBGOAL_HOURS} hours.", parent=self):
+            self.done_var.set(False)
+            return
+        try:
+            message = Long_Term_Goals.check_off(current["number"])
+        except ValueError as e:
+            self.refresh()
+            messagebox.showerror("Subgoal done", str(e), parent=self)
+            return
+        self._show_message("")
+        self.refresh()
+        messagebox.showinfo("Subgoal done", message, parent=self)
+
     def _send_proof(self):
         path = filedialog.askopenfilename(parent=self, title="Image proving the subgoal is done",
                                           filetypes=IMAGE_TYPES)
@@ -670,6 +691,7 @@ class LongTermGoalsScreen(ttk.Frame):
             return
         self.busy = True
         self.proof_button.configure(state="disabled")
+        self.done_check.configure(state="disabled")
         self._show_message("Checking the image with Claude… (a few seconds)")
         run_in_background(self, lambda: Long_Term_Goals.submit_proof(path), self._proof_checked)
 

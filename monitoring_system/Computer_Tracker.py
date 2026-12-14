@@ -38,6 +38,7 @@ from Pomodoro import Pomodoro
 from Push_Notifier import BlockedContentNotifier
 from Tracker_UI import TrackerUI
 from Work_Mode import WorkMode
+from Work_Push import WorkPush
 from YouTube import YouTubeGuard
 
 '''
@@ -47,8 +48,8 @@ writes activity rows to the daily CSV, handles midnight rollover, and starts the
 Every poll it also enforces blocking (police()): the full-screen block overlay over a blocked app (the blocked-content
 list always; work mode's allow list while work mode enforces it), work mode learning, the browser tamper check
 (Browser_Guard.py), work mode's timer/inactivity tick (Work_Mode.py), and (v1.8) the morning YouTube time
-(YouTube.py: counted here, blocked through the extension's server, after work mode's own URL rules). Its windows live on their own Tk thread
-(Tracker_UI.py).
+(YouTube.py: counted here, blocked through the extension's server, after work mode's own URL rules), and the
+morning's push to enter work mode (Work_Push.py). Its windows live on their own Tk thread (Tracker_UI.py).
 
 v1.6 accountability: at start, Run_Guard judges how the last run ended (killed outside an update window = a
 violation) and keeps this run's record + heartbeat; a crash or Ctrl+C is written to it before exiting. Every
@@ -122,6 +123,9 @@ def main():
     work.set_listener(pomodoro.on_work_mode)
     set_pomodoro(pomodoro)
 
+    push = WorkPush(ui, work)  # v1.8: popups until this morning's first 30-minute work mode session (Work_Push.py)
+    work.set_stop_note(push.stop_note)
+
     server, port = start_server()
     print(f"Tracking started. Extension server on {SERVER_HOST}:{port}")
 
@@ -170,6 +174,7 @@ def main():
         work.tick(now, (info.hwnd if info else None, url))
         youtube.police(None if own else info, url, now)
         pomodoro.tick(now)
+        push.tick(now)
 
     def sync_session_end(end_time):
         """Push the just-finished session's duration to the Pi API. Mirrors the

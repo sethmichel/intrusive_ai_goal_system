@@ -102,6 +102,11 @@ PEER_ALIVE_FRESH_SECONDS = 600  # the PC counts as running (and so sends the 9 A
 # a machine that just started or woke up waits this long before judging or sending the report, so the other
 # machine's newest files (and its "report sent" note) have arrived through Drive first
 REPORT_STARTUP_WAIT_SECONDS = 300
+# v1.8, against the friend getting a report twice: no machine sends it before Google Drive has been running this long
+# (counted again after a wake), and after sending, this machine stays awake with a popup up for this long, so Drive
+# can bring the "report sent" note to the other machine
+DRIVE_UP_BEFORE_REPORT_SECONDS = 60
+REPORT_SYNC_SECONDS = 60
 SYNC_LATE_HOURS = 24  # the other machine's data for a day arriving later than this after the day ended = "synced late"
 MACHINE_SILENT_DAYS = 7  # the other machine not checking in for this long = a violation ("went silent")
 MACHINE_SILENT_WARN_DAYS_BEFORE = (2, 1)  # warnings (phone + popup, not the friend) this many days before that
@@ -187,7 +192,8 @@ FREE_PASS_COOLDOWN_WEEKS = 2  # one free day pass; after using it, it's back on 
 DAY_JUDGE_DELAY_SECONDS = 300  # a finished day is judged this long after midnight (work mode's midnight save first)
 
 # ── the freedom cutoff (v1.8) ──
-# Before this hour every day: games are blocked (Games.py) and YouTube is limited (YouTube.py). Change it here only.
+# Before this hour every day: games are blocked (Games.py), YouTube is limited (YouTube.py) and you're pushed to enter
+# work mode (Work_Push.py). Change it here only.
 FREE_TIME_FROM_HOUR = 14  # 2:00 PM
 
 # ── YouTube before the freedom cutoff (YouTube.py, v1.8): not a violation -- YouTube is simply blocked ──
@@ -197,6 +203,17 @@ YOUTUBE_MORNING_MINUTES = 15  # YouTube allowed a day before FREE_TIME_FROM_HOUR
 YOUTUBE_WARNING_MINUTES = 2  # a popup this long before it's used up
 YOUTUBE_NOT_COUNTED_HOSTS = ("music.youtube.com",)
 YOUTUBE_TIME_SAVE_SECONDS = 30  # YouTube time still running is written to youtube_time.csv this often
+
+# ── pushing you to enter work mode in the morning (Work_Push.py, v1.8 step j): not a violation, only popups ──
+# Counted from the day's first login (unlock or sign-in) on either machine, until one work mode session has
+# WORK_PUSH_SESSION_MINUTES counted minutes. Never after FREE_TIME_FROM_HOUR or on a free pass day.
+MORNING_FROM_HOUR = 4  # a login before 4:00 AM is still the night before
+WORK_PUSH_AFTER_MINUTES = 60  # this long after the first login the popups start...
+WORK_PUSH_EVERY_MINUTES = 10  # ...again this often...
+WORK_PUSH_STUCK_AFTER_MINUTES = 120  # ...and this long after the login a window stays in the corner of the screen
+WORK_PUSH_REPEAT_SECONDS = 10  # it's put back on top (or opened again) this often
+WORK_PUSH_SESSION_MINUTES = 30  # one session this long (pauses not counted) ends it for the day
+WORK_PUSH_SKIP_LOGIN_MINUTES = 60  # a first login this close to FREE_TIME_FROM_HOUR (or after it): not that day
 
 # ── video games (Games.py, v1.7): not violations -- games are simply blocked ──
 # A game = an app run from a Steam library (...\steamapps\common\...), or one in the games list (games_list.json in
