@@ -22,7 +22,7 @@ from Work_Mode import TIME_COLUMNS, _append_csv, logged_seconds_by_day, split_at
 '''
 YouTube before the freedom cutoff (v1.8). Not a violation: YouTube is simply blocked, like games.
 
-Outside work mode, before Config.FREE_TIME_FROM_HOUR (2 PM), YOUTUBE_MORNING_MINUTES (15) of YouTube a day, both
+Outside work mode, before Config.FREE_TIME_FROM_HOUR (2 PM), YOUTUBE_MORNING_MINUTES (30) of YouTube a day, both
 machines together (enough for one video). YOUTUBE_WARNING_MINUTES (2) before it's used up a popup says so; once
 it's used up, YouTube is blocked until 2 PM: the tracker answers the extension's reports with blocked / "youtube"
 (url_block_reason, chained after work mode's in Computer_Tracker), and the extension sends the tab to its blocked

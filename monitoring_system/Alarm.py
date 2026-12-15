@@ -33,14 +33,18 @@ the wake-up alarm (v1.8 step h): prove you're up and out of bed with a photo wit
 alarm, every morning. It's an attachment to one "every day" photo check (Photo_Checks.py: the linked check's deadline
 is the alarm's, a missed morning is that check's violation, even in beta). This doesn't ring; your phone does.
 
-Turning it on, moving it to another check and turning it off: the Alarm button on the GUI's home screen (turn_on,
-move_to, turn_off). Off only ALARM_OPT_OUT_AFTER_MONTHS after it was turned on, and that's a violation (judge). All
-of it counts from the next day on.
+Turning it on, moving it to another check, setting tomorrow's alarm time and turning it off: the Alarm button on the
+GUI's home screen (turn_on, move_to, set_alarm_time, turn_off). The bot can set a day's time only while it has none.
+Off only ALARM_OPT_OUT_AFTER_MONTHS after it was turned on, and that's a violation (judge). All of it counts from the
+next day on.
 
 The bot (AlarmBot, run by the tracker every accountability check). It only ever talks to YOU (user_snowflake_id):
-  - the alarm time: from ALARM_ASK_HOUR (7 PM) it asks for tomorrow's alarm every ALARM_ASK_EVERY_MINUTES until you
-    answer or it's midnight. No answer: the last alarm time stays. A time sent any time before midnight counts for the
-    next day, the latest one wins, and the bot confirms it.
+  - the alarm time: from ALARM_ASK_HOUR (7 PM), if tomorrow's alarm was set today, it DMs you a reminder of it (again
+    after every change in the app); if not, it asks for it every ALARM_ASK_EVERY_MINUTES until it's set or it's
+    midnight. Not set: the last alarm time stays. You set it by answering with a time (any time before midnight
+    counts for the next day, the bot confirms it) only while the next day has none of its own; after that only the
+    app changes it, and a time DMed to the bot gets "already set" back.
+  - at the alarm: a DM asking for the photo (once, not if one is in already).
   - the photo: DM it between the alarm and ALARM_PROOF_MINUTES after it. Claude checks it and the bot answers; if it
     isn't accepted you can send another one until the time is up.
   What counts is when Discord got a message, not when this read it, so everything also works late: a PC that was
@@ -51,15 +55,20 @@ The bot (AlarmBot, run by the tracker every accountability check). It only ever 
 
 Waking (only where Config.ALARM_WAKES_THIS_MACHINE: the PC; Wake.py): the PC wakes itself
   - ALARM_WAKE_MINUTES_BEFORE the alarm, and stays awake until ALARM_PROCESS_MINUTES after the photo's time is up
-  - at ALARM_ASK_HOUR to ask, for ALARM_ASK_STAY_AWAKE_MINUTES
-  - at ALARM_LAST_CHECK (11:50 PM) to look for an answer, for ALARM_LAST_CHECK_STAY_AWAKE_MINUTES
-  (the last two only if tomorrow's alarm wasn't set yet) and then goes back to sleep, if it was this that woke it and
-  nobody touched the keyboard or mouse since. If an alarm time was changed while the PC slept, it finds out at
-  its next wake-up and sets the new one. After a restart overnight the tracker isn't running, so nothing wakes or asks;
-  the photo still counts and is found once you sign in.
+  - at ALARM_ASK_HOUR to ask or remind, for ALARM_ASK_STAY_AWAKE_MINUTES
+  - at ALARM_LAST_CHECK (11:50 PM) to say the last time stays, for ALARM_LAST_CHECK_STAY_AWAKE_MINUTES
+  (the last two only while tomorrow's alarm isn't set, or its reminder isn't sent yet) and then goes back to sleep,
+  if it was this that woke it (Wake.woke_for: up to WAKE_LATE_MINUTES late counts, the PC's wake-ups come minutes
+  late) and nobody touched the keyboard or mouse since. The same goes for the friend report's wake-up at 8:47
+  (Report_Wake only holds the PC awake; once it lets go, back_to_sleep puts it to sleep: Windows itself often doesn't).
+  If an alarm time was changed while the PC slept, it finds out at its next wake-up and sets the new one. After a
+  restart overnight the tracker isn't running, so nothing wakes or asks; the photo still counts and is found once
+  you sign in.
 '''
 
 HOLD_REASON = "wake-up alarm"
+SET_IT_HERE = "the Alarm button on the Activity Tracker's home screen"
+ASK, REMIND = "ask", "remind"  # what the bot still has to say about tomorrow's alarm in the evening
 FIRST_READ_DAYS = 2  # a machine that never read your DMs starts this far back at most
 EARLY_PHOTO_MINUTES = 60  # a photo this long before the alarm gets a "too early"; other photos are ignored
 LATE_PHOTO_MINUTES = 5  # the same for "too late"
@@ -112,6 +121,31 @@ def move_to(check_id, now=None):
     check = _linkable(check_id)
     Alarm_Times.add_event(Alarm_Times.LINKED, now, check=check_id)
     log(f"wake-up alarm linked to photo check {check['label']} from tomorrow on")
+
+
+def set_alarm_time(time_text, now=None):
+    """Set tomorrow's alarm ("7:30 am"), the GUI being the only place to. Returns (that day, "HH:MM"). Raises
+    ValueError."""
+    now = now or datetime.now()
+    if Alarm_Times.load().check is None:
+        raise ValueError("The alarm is off.")
+    value = Alarm_Times.parse_time(time_text)
+    day = Alarm_Times.set_time(value, now)
+    log(f"wake-up alarm: set to {Alarm_Times.describe(value)} for {day_label(day)}")
+    return day, value
+
+
+def last_time(alarm, now):
+    """Today's alarm time ("HH:MM"; the one picked yesterday, or carried over), for the GUI's "Use again"; or None."""
+    return alarm.time_on(now.date())
+
+
+def reminder_note(now=None):
+    """What the GUI says about the bot's reminder after a time was set."""
+    now = now or datetime.now()
+    if now.hour >= ALARM_ASK_HOUR:
+        return "The bot will DM you a reminder of it in a few minutes."
+    return f"The bot will DM you a reminder of it at {ALARM_ASK_HOUR % 12}:00 PM."
 
 
 def can_turn_off(alarm, now):
@@ -181,13 +215,28 @@ class AlarmBot:
 
     # ── waking, staying awake, going back to sleep ──
 
+    def _woke_for(self, now):
+        """What the PC woke up for by itself, if this wake-up noticed at `now` is one of ours: the wake timer this
+        sets, or the friend report's scheduled task (Report_Wake). None: someone woke it, or something else did."""
+        if self.wake.woke_for(self.wake.armed_for(), now):
+            return "the wake-up alarm"
+        start, end = Report_Wake.window(now)
+        if start <= now < end:
+            return "the friend's report"
+        return None
+
     def on_resume(self, now):
         """The tracker loop noticed the PC was asleep until now."""
+        reason = self._woke_for(now) if self.wakes else None
         with self._lock:
-            self._woke_at = now if self.wake.woke_for(self.wake.armed_for(), now) else None
+            self._woke_at = now if reason else None
             self._read_at = None  # read your DMs right away
-        if self._woke_at is not None:
-            log("the PC woke up for the wake-up alarm")
+        if reason:
+            log(f"the PC woke up by itself for {reason}; it goes back to sleep afterwards unless someone uses it")
+        elif self.wakes:
+            armed = self.wake.armed_for()
+            log(f"the PC woke up, not for the alarm or the report (wake-up set for "
+                f"{f'{armed:%m/%d %H:%M}' if armed else 'nothing'}): Windows decides when it sleeps again")
         self.stay_awake(now)
 
     def _hold_windows(self, alarm, now):
@@ -197,7 +246,7 @@ class AlarmBot:
         proof = alarm.window_on(today)
         if proof is not None:
             windows.append((proof[0] - _minutes(ALARM_WAKE_MINUTES_BEFORE), proof[1] + _minutes(ALARM_PROCESS_MINUTES)))
-        if alarm.check is not None and (self._woke_at is not None or not alarm.answered(today + timedelta(days=1))):
+        if alarm.check is not None and (self._woke_at is not None or self._evening_due(alarm, today)):
             ask, last = _at(today, ALARM_ASK_HOUR), _at(today, *ALARM_LAST_CHECK)
             windows.append((ask, ask + _minutes(ALARM_ASK_STAY_AWAKE_MINUTES)))
             windows.append((last, last + _minutes(ALARM_LAST_CHECK_STAY_AWAKE_MINUTES)))
@@ -210,9 +259,20 @@ class AlarmBot:
             proof = alarm.window_on(day)
             if proof is not None:
                 times.append(proof[0] - _minutes(ALARM_WAKE_MINUTES_BEFORE))
-            if alarm.check is not None and not alarm.answered(day + timedelta(days=1)):
+            if self._evening_due(alarm, day):
                 times += [_at(day, ALARM_ASK_HOUR), _at(day, *ALARM_LAST_CHECK)]
         return min((t for t in times if t > now), default=None)
+
+    @staticmethod
+    def _evening_due(alarm, day):
+        """What the bot still has to say on the evening of `day` about the next day's alarm: ASK (not set yet),
+        REMIND (set, but its reminder isn't sent yet) or None. Local files only (stay_awake runs right after a wake)."""
+        if alarm.check is None:
+            return None
+        latest = alarm.latest_for(day + timedelta(days=1))
+        if latest is None:
+            return ASK
+        return None if Alarm_Times.load_state().get("told") == latest[1] else REMIND
 
     def stay_awake(self, now):
         """Hold the PC awake (or let go) and set the next wake-up. No network: it has to happen right after a wake."""
@@ -225,8 +285,9 @@ class AlarmBot:
         self.wake.wake_at(self.next_wake(alarm, now))
 
     def back_to_sleep(self, now):
-        """If the PC woke up for this, it's done, and nobody has used the PC since: put it back to sleep. The last
-        thing in a run. Returns whether it slept."""
+        """If the PC woke up by itself (for the alarm or the friend's report, _woke_for), nothing holds it awake any
+        more (this, Report_Wake) and nobody has used the PC since: put it back to sleep. The last thing in a run.
+        Returns whether it slept."""
         if not self.wakes or self._woke_at is None:
             return False
         awake = (now - self._woke_at).total_seconds()
@@ -260,7 +321,8 @@ class AlarmBot:
                 or (now - self._read_at).total_seconds() >= ALARM_IDLE_POLL_SECONDS)
 
     def tick(self, now=None):
-        """Read your DMs if it's time to, answer them, and ask for tomorrow's alarm. Blocks for the network and Claude."""
+        """Read your DMs if it's time to, answer them, and ask for (or remind you of) tomorrow's alarm. Blocks for the
+        network and Claude."""
         now = now or datetime.now()
         self.stay_awake(now)
         alarm = Alarm_Times.load()
@@ -269,8 +331,9 @@ class AlarmBot:
         if not self._due_to_read(alarm, now) or not self._read(alarm, now):
             return
         self._read_at = now
-        self._ask(Alarm_Times.load(), now)
-        self.stay_awake(now)  # an answer may have moved the next wake-up
+        self._wake_up_call(Alarm_Times.load(), now)
+        self._evening(Alarm_Times.load(), now)
+        self.stay_awake(now)  # a reminder sent, or a time set on the other machine, may have moved the next wake-up
 
     def _channel(self, state):
         if state.get("channel_id"):
@@ -308,8 +371,10 @@ class AlarmBot:
                     return False  # tried again at the next check, from this message on
                 if answer and m["id"] not in answered:
                     self.discord.reply_in_channel(channel, answer, reply_to=m["id"])
+            state = Alarm_Times.load_state()  # handling it may have saved something (a time it took)
             state["last_seen_id"] = m["id"]
             Alarm_Times.save_state(state)
+        state = Alarm_Times.load_state()
         state["read_until"] = now.isoformat(timespec="seconds")
         Alarm_Times.save_state(state)
         return True
@@ -323,27 +388,38 @@ class AlarmBot:
             return True, None
         if Alarm_Times.looks_like_time(m["text"]):
             at = max(m["sent_at"], m["edited_at"] or m["sent_at"])  # editing an old message doesn't backdate a time
-            return True, self._time(m, at, now)
+            return True, self._time(m, at)
         evening = m["sent_at"].hour >= ALARM_ASK_HOUR and m["sent_at"].date() == now.date()
         if evening and not alarm.answered(now.date() + timedelta(days=1)):
             return True, f"I only understand an alarm time. {Alarm_Times.FORMAT_HINT}"
         return True, None  # not for the alarm (a yes/no to Claude's joke, ...)
 
-    def _time(self, m, at, now):
+    def _time(self, m, at):
+        """An alarm time DMed to the bot: it sets the next day's alarm only while that day has none of its own yet;
+        changing one that's set is for the app."""
+        event_id = f"discord-{m['id']}"
+        day = at.date() + timedelta(days=1)
+        alarm = Alarm_Times.load()
+        if alarm.answered(day) and not alarm.has_event(event_id):
+            value, _ = alarm.latest_for(day)
+            return (f"Your alarm on {day_label(day)} is already set to **{Alarm_Times.describe(value)}**, so I didn't "
+                    f"change it. To change it, use {SET_IT_HERE}.")
         try:
             value = Alarm_Times.parse_time(m["text"])
         except ValueError as e:
-            return f"That didn't work, your alarm wasn't changed. {e}"
-        day = Alarm_Times.set_time(value, at, f"discord-{m['id']}")
-        log(f"wake-up alarm: set to {Alarm_Times.describe(value)} for {day_label(day)}")
+            return f"That didn't work, your alarm wasn't set. {e}"
+        Alarm_Times.set_time(value, at, event_id)
+        log(f"wake-up alarm: set to {Alarm_Times.describe(value)} for {day_label(day)} (by Discord)")
         alarm = Alarm_Times.load()
         window = alarm.window_on(day)
-        if window is None or alarm.time_on(day) != value:
-            return None  # a later message already changed it
+        if window is None or alarm.latest_for(day) != (value, event_id):
+            return None  # the app set it too, later
+        state = Alarm_Times.load_state()
+        state["told"] = event_id  # this answer is its reminder
+        Alarm_Times.save_state(state)
         return (f"Got it: your alarm is **{Alarm_Times.describe(value)}** on {day_label(day)}. Send me the photo for "
                 f"{self._check_label(alarm, day)} between {Photo_Checks.clock(window[0])} and "
-                f"{Photo_Checks.clock(window[1])}."
-                + (" You can still change it until midnight: just send another time." if day > now.date() else ""))
+                f"{Photo_Checks.clock(window[1])}. To change it, use {SET_IT_HERE}.")
 
     def _check_label(self, alarm, day):
         check = Photo_Checks.find_check(alarm.check_on(day) or "", include_deleted=True)
@@ -380,11 +456,56 @@ class AlarmBot:
         if channel:
             self.discord.reply_in_channel(channel, text)
 
-    def _ask(self, alarm, now):
-        """Ask for tomorrow's alarm, from ALARM_ASK_HOUR on, until it's answered."""
-        tomorrow = now.date() + timedelta(days=1)
-        if alarm.check is None or now.hour < ALARM_ASK_HOUR or alarm.answered(tomorrow):
+    def _wake_up_call(self, alarm, now):
+        """At the alarm: a DM asking for the photo, once a morning, unless one is in already."""
+        today = now.date()
+        window = alarm.window_on(today)
+        if window is None or not window[0] <= now < window[1]:
             return
+        state = Alarm_Times.load_state()
+        if state.get("woke_you") == today.isoformat():
+            return
+        check = Photo_Checks.find_check(alarm.check_on(today) or "", include_deleted=True)
+        if check is not None:
+            result = Photo_Checks.period_result(check, today, today, check["schedule"], Photo_Checks.submissions())
+            if today in result["approved"] or today in result["pending"]:
+                return
+        text = (f"Good morning! It's your {Photo_Checks.clock(window[0])} alarm: send me the photo for "
+                f"{self._check_label(alarm, today)} by **{Photo_Checks.clock(window[1])}**.")
+        if self.discord.reply_in_channel(state["channel_id"], text):
+            state["woke_you"] = today.isoformat()
+            Alarm_Times.save_state(state)
+            log("wake-up alarm: asked you for the photo")
+
+    def _evening(self, alarm, now):
+        """From ALARM_ASK_HOUR on: remind you of tomorrow's alarm if it was set today, else ask you to set it."""
+        if now.hour < ALARM_ASK_HOUR:
+            return
+        due = self._evening_due(alarm, now.date())
+        if due == REMIND:
+            self._remind(alarm, now)
+        elif due == ASK:
+            self._ask(alarm, now)
+
+    def _remind(self, alarm, now):
+        """Tell you tomorrow's alarm, once per time set (a change gets its own reminder)."""
+        tomorrow = now.date() + timedelta(days=1)
+        value, event_id = alarm.latest_for(tomorrow)
+        window = alarm.window_on(tomorrow)
+        state = Alarm_Times.load_state()
+        if window is None:  # the alarm is off from tomorrow on: nothing to remind
+            return
+        text = (f"Reminder: your alarm tomorrow ({day_label(tomorrow)}) is **{Alarm_Times.describe(value)}**. Send me "
+                f"the photo for {self._check_label(alarm, tomorrow)} between {Photo_Checks.clock(window[0])} and "
+                f"{Photo_Checks.clock(window[1])}. To change it before midnight, use {SET_IT_HERE}.")
+        if self.discord.reply_in_channel(state["channel_id"], text):
+            state["told"] = event_id
+            Alarm_Times.save_state(state)
+            log(f"wake-up alarm: reminded you of {day_label(tomorrow)}'s alarm")
+
+    def _ask(self, alarm, now):
+        """Ask you to set tomorrow's alarm in the app, until it's set."""
+        tomorrow = now.date() + timedelta(days=1)
         state = Alarm_Times.load_state()
         asked = state.get("asked") if isinstance(state.get("asked"), dict) else {}
         if asked.get("day") != tomorrow.isoformat():
@@ -395,15 +516,16 @@ class AlarmBot:
         if asked.get("final"):
             return
         if final:
-            text = (f"You didn't answer, so your alarm stays **{stays}** tomorrow ({day_label(tomorrow)}). You can still "
-                    f"change it until midnight.")
+            text = (f"You didn't set it, so your alarm stays **{stays}** tomorrow ({day_label(tomorrow)}). You can still "
+                    f"set it until midnight: answer with a time, or use {SET_IT_HERE}.")
         else:
             last = datetime.fromisoformat(asked["at"]) if asked.get("at") else None
             if last is not None and now - last < _minutes(ALARM_ASK_EVERY_MINUTES):
                 return
             text = (f"What time is your alarm tomorrow ({day_label(tomorrow)})? Answer like **7:30 AM** "
-                    f"({ALARM_EARLIEST_HOUR}:00 AM or later, before {ALARM_LATEST_HOUR}:00 AM). Without an answer by "
-                    f"midnight it stays {stays}. I'll keep asking every {ALARM_ASK_EVERY_MINUTES} minutes.")
+                    f"({ALARM_EARLIEST_HOUR}:00 AM or later, before {ALARM_LATEST_HOUR}:00 AM), or set it with "
+                    f"{SET_IT_HERE}. Not set by midnight: it stays **{stays}**. I'll keep asking every "
+                    f"{ALARM_ASK_EVERY_MINUTES} minutes.")
         if self.discord.reply_in_channel(state["channel_id"], text):
             asked.update(at=now.isoformat(timespec="seconds"), final=final)
             state["asked"] = asked
@@ -417,11 +539,15 @@ def rules_text():
     return (f"Every morning, send the linked check's photo to the bot on Discord within {ALARM_PROOF_MINUTES} minutes of "
             f"your alarm. Missing it goes in your friend's report, even if the check is in beta. (Your phone rings, not "
             f"this.)\n\n"
-            f"From {ALARM_ASK_HOUR % 12}:00 PM the bot asks for the next day's alarm until you answer "
-            f"({ALARM_EARLIEST_HOUR}:00 AM or later, before {ALARM_LATEST_HOUR}:00 AM). No answer by midnight: the last "
-            f"alarm time stays. After midnight, that morning's alarm can't be changed.\n\n"
-            f"If it's asleep, the PC wakes itself just before the alarm, at {ALARM_ASK_HOUR % 12}:00 PM to ask, and at "
-            f"{last_check} if you haven't answered, then goes back to sleep. Don't shut it down at night.\n\n"
+            f"Set tomorrow's alarm here ({ALARM_EARLIEST_HOUR}:00 AM or later, before {ALARM_LATEST_HOUR}:00 AM; "
+            f"\"Use again\" takes today's time), or answer the bot on Discord with a time like 7:30 AM while it isn't "
+            f"set yet; once it's set, only here can change it. From {ALARM_ASK_HOUR % 12}:00 PM the bot DMs you a "
+            f"reminder of it if you set it today, else it asks you to set it until you do. Not set by midnight: the "
+            f"last alarm time stays. A time set after midnight is for the next day, never that morning. At the alarm, "
+            f"the bot DMs you for the photo.\n\n"
+            f"If it's asleep, the PC wakes itself just before the alarm, at {ALARM_ASK_HOUR % 12}:00 PM to ask or "
+            f"remind, and at {last_check} if you haven't set it, then goes back to sleep. Don't shut it down at "
+            f"night.\n\n"
             f"Everything you change here counts from tomorrow on. Turning the alarm off is only possible "
             f"{ALARM_OPT_OUT_AFTER_MONTHS} month after turning it on, and goes in your friend's report. Linking another "
             f"check is free.")

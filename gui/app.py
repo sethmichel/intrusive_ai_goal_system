@@ -56,7 +56,8 @@ top bar:
                     work goal, the 5-hour day, photo check periods, long-term goal 1's subgoal -- then what's done
                     and what was missed (monitoring_system/Home_Checklist.py, the same checks as the friend's report).
                     Nothing can be ticked off by hand; clicking a line opens the screen where it's done. Its
-                    Alarm button turns the wake-up alarm on / off and links it to a photo check (AlarmDialog, Alarm.py).
+                    Alarm button turns the wake-up alarm on / off, links it to a photo check and sets tomorrow's
+                    alarm time, the only place it can be set (AlarmDialog, Alarm.py).
   - Long-Term Goals: long-term goal 1 and its subgoals -- set the next subgoal, check the current one off as
                     done (or send an image that proves it, checked by Claude), and the done ones
                     (monitoring_system/Long_Term_Goals.py). Names come from the goals secrets file and
@@ -409,9 +410,9 @@ class HomeScreen(ttk.Frame):
 
 
 class AlarmDialog(tk.Toplevel):
-    """The wake-up alarm (v1.8, Alarm.py): off = pick the check to link and tomorrow's alarm, and turn it on; on = link
-    another check, or turn it off (a violation, and only a month after it was turned on). The daily alarm time is set
-    by answering the bot on Discord, not here."""
+    """The wake-up alarm (v1.8, Alarm.py): off = pick the check to link and tomorrow's alarm, and turn it on; on = set
+    tomorrow's alarm time (only here, never through the bot; "Use again" takes today's), link another check, or turn
+    it off (a violation, and only a month after it was turned on)."""
 
     def __init__(self, home):
         super().__init__(home)
@@ -447,17 +448,31 @@ class AlarmDialog(tk.Toplevel):
                       style="Error.TLabel").pack(anchor="w", padx=(8, 0))
 
         self.time_var = tk.StringVar()
-        if not on:
+        tomorrow = now.date() + timedelta(days=1)
+        row = ttk.Frame(body)
+        row.pack(anchor="w", pady=(10, 0))
+        ttk.Label(row, text=f"Tomorrow's alarm ({day_label(tomorrow)}):").pack(side="left")
+        entry = ttk.Entry(row, textvariable=self.time_var, width=10)
+        entry.pack(side="left", padx=6)
+        entry.bind("<Return>", lambda e: self._save() if on else self._turn_on())
+        window = self.alarm.window_on(tomorrow) if on else None
+        if window is None:
+            hint = "like 7:30 AM"
+        elif self.alarm.answered(tomorrow):
+            hint = f"like 7:30 AM (set to {clock(window[0])})"
+        else:
+            hint = f"like 7:30 AM (not set yet: {clock(window[0])} if you don't)"
+        ttk.Label(row, text=hint, style="Muted.TLabel").pack(side="left")
+        last = Alarm.last_time(self.alarm, now)
+        if last is not None:
             row = ttk.Frame(body)
-            row.pack(anchor="w", pady=(10, 0))
-            ttk.Label(row, text="Tomorrow's alarm:").pack(side="left")
-            ttk.Entry(row, textvariable=self.time_var, width=10).pack(side="left", padx=6)
-            ttk.Label(row, text="like 7:30 AM; after that, answer the bot on Discord", style="Muted.TLabel").pack(
-                side="left")
+            row.pack(anchor="w", pady=(6, 0))
+            ttk.Label(row, text=f"Today's alarm: {Alarm_Times.describe(last)}").pack(side="left")
+            ttk.Button(row, text="Use again", command=lambda: self._use_again(last, on)).pack(side="left", padx=6)
         buttons = ttk.Frame(body)
         buttons.pack(fill="x", pady=(16, 0))
         ttk.Button(buttons, text="Close", command=self.destroy).pack(side="left")
-        ttk.Button(buttons, text="Save" if on else "Turn on", command=self._move if on else self._turn_on).pack(
+        ttk.Button(buttons, text="Save" if on else "Turn on", command=self._save if on else self._turn_on).pack(
             side="right")
         if on:  # never greyed out: when it can't be turned off yet, clicking says why
             ttk.Button(buttons, text="Turn off…", command=self._turn_off).pack(side="right", padx=(0, 8))
@@ -496,21 +511,48 @@ class AlarmDialog(tk.Toplevel):
         if messagebox.askyesno(
                 self.title(), f"Turn the alarm on with photo check {check['label']} ({check['name']})?\n\nThe first "
                               f"alarm is tomorrow at {value}.{self._wipes(check)} You can't turn it off for a month, and "
-                              f"turning it off after that goes in your friend's report.", parent=self):
+                              f"turning it off after that goes in your friend's report.\n\n{Alarm.reminder_note()}",
+                parent=self):
             self._do(lambda: Alarm.turn_on(check["id"], self.time_var.get()))
 
-    def _move(self):
+    def _use_again(self, value, on):
+        """The same as typing today's alarm time in: set right away when the alarm is on, else just filled in."""
+        self.time_var.set(Alarm_Times.describe(value))
+        if on and self._set_time():
+            self.destroy()
+            self.home.refresh()
+
+    def _set_time(self):
+        """Set tomorrow's alarm from the time box. Returns whether it was set."""
+        try:
+            day, value = Alarm.set_alarm_time(self.time_var.get())
+        except (ValueError, OSError) as e:
+            messagebox.showerror(self.title(), f"Tomorrow's alarm: {e}", parent=self)
+            return False
+        self.time_var.set("")
+        messagebox.showinfo(self.title(), f"Your alarm on {day_label(day)} is {Alarm_Times.describe(value)}.\n\n"
+                                          f"{Alarm.reminder_note()}", parent=self)
+        return True
+
+    def _save(self):
+        """The alarm is on: set tomorrow's time if one was typed in, and link the picked check if it changed."""
         check = self._picked()
         if check is None:
             return
-        if check["id"] == self.alarm.check:
-            self.destroy()  # nothing was changed
-            return
-        if messagebox.askyesno(
+        if self.time_var.get().strip():
+            if not self._set_time():
+                return
+        if check["id"] != self.alarm.check and messagebox.askyesno(
                 self.title(), f"Link the alarm to photo check {check['label']} ({check['name']}) from tomorrow on?"
                               f"{self._wipes(check)} The check linked now goes back to being due at midnight.",
                 parent=self):
-            self._do(lambda: Alarm.move_to(check["id"]))
+            try:
+                Alarm.move_to(check["id"])
+            except (ValueError, OSError) as e:
+                messagebox.showerror(self.title(), str(e), parent=self)
+                return
+        self.destroy()
+        self.home.refresh()
 
     def _turn_off(self):
         allowed, reason = Alarm.can_turn_off(self.alarm, datetime.now())

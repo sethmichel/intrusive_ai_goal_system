@@ -199,7 +199,7 @@ FREE_TIME_FROM_HOUR = 14  # 2:00 PM
 # ── YouTube before the freedom cutoff (YouTube.py, v1.8): not a violation -- YouTube is simply blocked ──
 # Outside work mode only (work mode has its own rules). Both machines' time together. YouTube = youtube.com and its
 # subdomains and youtu.be, except YOUTUBE_NOT_COUNTED_HOSTS and the videos/playlists on the work mode allow list.
-YOUTUBE_MORNING_MINUTES = 15  # YouTube allowed a day before FREE_TIME_FROM_HOUR; then blocked until it
+YOUTUBE_MORNING_MINUTES = 30  # YouTube allowed a day before FREE_TIME_FROM_HOUR; then blocked until it
 YOUTUBE_WARNING_MINUTES = 2  # a popup this long before it's used up
 YOUTUBE_NOT_COUNTED_HOSTS = ("music.youtube.com",)
 YOUTUBE_TIME_SAVE_SECONDS = 30  # YouTube time still running is written to youtube_time.csv this often
@@ -266,12 +266,12 @@ ALARM_PROCESS_MINUTES = 2  # the PC stays awake this much longer, for the bot to
 ALARM_WAKE_MINUTES_BEFORE = 3  # the PC wakes itself this long before the alarm
 ALARM_EARLIEST_HOUR = 4  # alarms are 4:00 AM or later (an alarm at 12:05 AM could be "proven" before going to bed)...
 ALARM_LATEST_HOUR = 10  # ...and before 10:00 AM
-ALARM_ASK_HOUR = 19  # the bot starts asking for tomorrow's alarm at 7 PM (waking the PC if it's asleep)...
-ALARM_ASK_EVERY_MINUTES = 30  # ...again this often until you answer, or midnight (then the last alarm time stays)
+ALARM_ASK_HOUR = 19  # at 7 PM the bot reminds you of tomorrow's alarm, or asks you to set it (waking the PC if asleep)...
+ALARM_ASK_EVERY_MINUTES = 30  # ...asking again this often until it's set, or midnight (then the last alarm time stays)
 ALARM_ASK_STAY_AWAKE_MINUTES = 10  # how long the PC stays awake at ALARM_ASK_HOUR
-ALARM_LAST_CHECK = (23, 50)  # no answer yet: the PC wakes again at 11:50 PM to look for one...
+ALARM_LAST_CHECK = (23, 50)  # not set yet: the PC wakes again at 11:50 PM to say the last one stays...
 ALARM_LAST_CHECK_STAY_AWAKE_MINUTES = 5  # ...for this long
-ALARM_IDLE_POLL_SECONDS = 600  # outside those times your DMs are read this often (an early answer still counts)
+ALARM_IDLE_POLL_SECONDS = 600  # outside those times your DMs are read this often
 ALARM_OPT_OUT_AFTER_MONTHS = 1  # it can be turned off this long after it was turned on (and that's a violation)
 ALARM_JUDGE_ANYWAY_HOURS = 24  # a morning is judged even if Discord couldn't be read for this long after it
 

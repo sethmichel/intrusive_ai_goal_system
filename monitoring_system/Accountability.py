@@ -29,7 +29,7 @@ the tracker's side of v1.6's accountability rules, run from Computer_Tracker.py:
   - run(), at start, after midnight and every ACCOUNTABILITY_CHECK_SECONDS, on a background thread (a slow
     network never stalls the tracker loop; a run still going makes the next call a no-op):
       1. announces update windows that ended
-      (then the wake-up alarm, Alarm.py: reads your Discord messages and asks for tomorrow's alarm, before judging)
+      (then the wake-up alarm, Alarm.py: reads your Discord messages and reminds you of / asks for tomorrow's alarm, before judging)
       2. judges finished days and deadlines: Work_Goals.judge, Photo_Checks.judge, Long_Term_Goals.judge (each
          violation goes to Violations.record: phone push + a popup here); a missed photo check period in beta
          is only a popup
@@ -121,7 +121,7 @@ class Accountability:
             for end in Update_Window.take_ended(now):
                 self.ui.call(self.ui.show_message, "Update window over",
                              f"The update window ended at {_clock(end)}. From now on the tracker has to keep running.")
-            try:  # your Discord messages (alarm times, the morning's photo) before anything is judged
+            try:  # your Discord messages (the morning's photo) before anything is judged
                 self.alarm.tick(now)
             except Exception:
                 log(f"WARNING: wake-up alarm check failed:\n{traceback.format_exc()}")

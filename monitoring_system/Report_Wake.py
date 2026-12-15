@@ -17,7 +17,9 @@ an overnight restart it isn't, and then nothing happens until you sign in).
 
 Windows puts a PC that woke up on its own back to sleep after about 2 minutes without keyboard or mouse input,
 so the tracker asks it to stay awake (Wake.hold; the screen stays off)
-from shortly before the wake time until the report is done, then lets go and Windows sleeps again. "Done" =
+from shortly before the wake time until the report is done, then lets go. Windows doesn't reliably sleep again after
+that (12/15: it counted the wake-up as attended and stayed up for hours), so the tracker puts it back to sleep itself
+if nobody used it since it woke up (Alarm.AlarmBot.back_to_sleep, the PC only). "Done" =
 the machine that sends the report (Sync.can_judge) has judged and tried to send after DIGEST_HOUR:00, and
 today's report went out or there was nothing to send. After this machine sends a report (at any time of the day) it
 holds for REPORT_SYNC_SECONDS more, so Google Drive can tell the other machine (Violations.syncing_report). It gives up REPORT_STAY_AWAKE_MAX_MINUTES after

@@ -1,7 +1,7 @@
 """
 v1.8 step h, the wake-up alarm (monitoring_system/Alarm.py, Alarm_Times.py, the alarm parts of Photo_Checks.py,
-Wake.py): turning it on / moving it / turning it off, alarm times by DM (carried over, locked at midnight), the bot
-asking from 7 PM, the photo by DM (too early, too late, rejected, approved, Claude or Discord down), judging (also in
+Wake.py): turning it on / moving it / turning it off, alarm times set in the app or by DM while unset (carried over,
+locked at midnight), the bot reminding of / asking for tomorrow's alarm from 7 PM, the DM at the alarm, the photo by DM (too early, too late, rejected, approved, Claude or Discord down), judging (also in
 beta, only after Discord was read), when the PC wakes, stays awake and goes back to sleep, and two machines.
 
     python Tests/test_alarm.py
@@ -219,6 +219,7 @@ with open(os.path.join(SCRATCH, "secrets", "activity_tracker_discord_info_SECRET
     f.write("bot_token=x\nuser_snowflake_id=1\n")
 check("a weekly check refused", "every day" in refused(lambda: Alarm.turn_on(weekly, "7:00 am", t(1, 20))))
 check("a bad time refused", refused(lambda: Alarm.turn_on(main_id, "11:00 am", t(1, 20))))
+check("no alarm time while it's off", "off" in refused(lambda: Alarm.set_alarm_time("7:00 am", t(1, 20))))
 Alarm.turn_on(main_id, "7:00 am", t(1, 20))
 c = PC.find_check(main_id)
 check("its due time is wiped", c["due_time"] is None)
@@ -236,7 +237,10 @@ check("no turning it off before a month", refused(lambda: Alarm.turn_off(t(20, 1
 
 print("waking for the alarm")
 said = tick(t(1, 21))
-check("tomorrow is set: it doesn't ask", said == [], said)
+check("set today: a reminder, not a question", len(said) == 1 and "Reminder" in said[0] and "7:00 AM" in said[0]
+      and "What time" not in said[0], said)
+check("the reminder doesn't name the check", "Example" not in said[0])
+check("only once", tick(t(1, 21, 30)) == [])
 check("the PC wakes 3 minutes before the alarm", wake.armed == t(2, 6, 57), wake.armed)
 bot.on_resume(t(2, 6, 57, 4))
 check("awake: held", wake.held)
@@ -247,6 +251,10 @@ print("the photo")
 discord.user_sends(t(2, 6, 58))
 said = tick(t(2, 6, 58, 30))
 check("too early: told so", len(said) == 1 and "Too early" in said[0], said)
+said = tick(t(2, 7, 0, 10))
+check("at the alarm: a DM asking for the photo", len(said) == 1 and "Good morning" in said[0] and "7:10 AM" in said[0]
+      and "Example" not in said[0], said)
+check("only once", tick(t(2, 7, 1)) == [])
 bot.check_fn = verdict(False)
 discord.user_sends(t(2, 7, 2))
 said = tick(t(2, 7, 2, 30))
@@ -278,14 +286,17 @@ bot.on_resume(t(2, 19, 0, 3))
 check("held for the question", wake.held)
 said = tick(t(2, 19, 0, 4))
 check("asks, with the last time as the default", len(said) == 1 and "What time" in said[0] and "7:00 AM" in said[0], said)
+check("...and says where to set it", "home screen" in said[0], said)
 check("not again right away", tick(t(2, 19, 5)) == [])
 tick(t(2, 19, 10))
 check("asleep again after 10 minutes", not wake.held and bot.back_to_sleep(t(2, 19, 10, 5)))
 check("the 11:50 PM check is next", wake.armed == t(2, 23, 50), wake.armed)
-discord.user_says(t(2, 22, 48), "6:30 am")
+Alarm.set_alarm_time("6:30 am", t(2, 22, 48))  # on the laptop, while the PC slept
+check("the PC still wakes at 11:50 PM for the reminder", bot.next_wake(Alarm_Times.load(), t(2, 22, 49)) == t(2, 23, 50))
 bot.on_resume(t(2, 23, 50, 2))
 said = tick(t(2, 23, 50, 3))
-check("the answer sent while it slept is confirmed", len(said) == 1 and "6:30 AM" in said[0] and "Thu 12/3" in said[0], said)
+check("a time set while it slept is reminded", len(said) == 1 and "Reminder" in said[0] and "6:30 AM" in said[0]
+      and "Thu 12/3" in said[0], said)
 check("and the PC wakes for the new time", wake.armed == t(3, 6, 27), wake.armed)
 tick(t(2, 23, 55))
 check("asleep after 5 minutes", bot.back_to_sleep(t(2, 23, 55, 5)))
@@ -293,16 +304,19 @@ check("asleep after 5 minutes", bot.back_to_sleep(t(2, 23, 55, 5)))
 print("nobody's asleep: asking until answered")
 discord.user_sends(t(3, 6, 31))
 bot.on_resume(t(3, 6, 27, 2))
-tick(t(3, 6, 31, 30))
+said = tick(t(3, 6, 31, 30))
+check("a photo in before the bot got to it: no alarm DM", len(said) == 1 and "Approved" in said[0], said)
 idle[0] = 3
 check("someone at the keyboard: no sleep", not bot.back_to_sleep(t(3, 6, 43)))
 idle[0] = 99999
 check("...not later either", not bot.back_to_sleep(t(3, 6, 50)))
 asked = [bool(tick(t(3, 19) + timedelta(minutes=m))) for m in range(0, 290, 10)]
 check("every 30 minutes from 7 PM", [i * 10 for i, a in enumerate(asked) if a] == list(range(0, 290, 30)), asked)
+check("the question says a reply works", "Answer like" in discord.bot_said()[-1])
+check("Use again offers today's time", Alarm.last_time(Alarm_Times.load(), t(3, 23)) == "06:30")
 discord.user_says(t(3, 23, 45), "seven")
 said = tick(t(3, 23, 45, 30))
-check("a wrong format is explained", len(said) >= 1 and "only understand" in said[0], said)
+check("a wrong format is explained", len(said) == 1 and "only understand" in said[0], said)
 said = tick(t(3, 23, 50))
 check("11:50 PM: it stays 6:30", len(said) == 1 and "stays **6:30 AM**" in said[0], said)
 check("then it stops asking", tick(t(3, 23, 59)) == [])
@@ -310,11 +324,21 @@ check("then it stops asking", tick(t(3, 23, 59)) == [])
 print("nothing changes a morning's alarm after midnight")
 discord.user_says(t(4, 0, 30), "9:30 am")
 said = tick(t(4, 0, 31))
-check("a time sent after midnight is for the next day", len(said) == 1 and "Sat 12/5" in said[0], said)
+check("not set yet: a DMed time sets it, for the next day after midnight", len(said) == 1 and "Got it" in said[0]
+      and "Sat 12/5" in said[0] and "9:30 AM" in said[0], said)
 check("this morning's alarm is the same", Alarm_Times.load().window_on(date(2026, 12, 4))[0] == t(4, 6, 30))
+check("the confirmation counts as its reminder", bot._evening_due(Alarm_Times.load(), date(2026, 12, 4)) is None)
+discord.user_says(t(4, 0, 40), "9:45 am")
+said = tick(t(4, 0, 41))
+check("set already: a DMed time doesn't change it", len(said) == 1 and "already set" in said[0] and "9:30 AM" in said[0]
+      and Alarm_Times.load().time_on(date(2026, 12, 5)) == "09:30", said)
 discord.user_says(t(3, 23, 58), "9:30 am", edited=t(4, 6, 0))
 tick(t(4, 6, 1))
 check("editing an old message doesn't either", Alarm_Times.load().window_on(date(2026, 12, 4))[0] == t(4, 6, 30))
+day, _ = Alarm.set_alarm_time("9:15 am", t(4, 1))
+check("the app can still change it", day == date(2026, 12, 5) and Alarm_Times.load().time_on(day) == "09:15")
+check("...and that gets its own reminder", bot._evening_due(Alarm_Times.load(), date(2026, 12, 4)) == Alarm.REMIND)
+Alarm.set_alarm_time("9:30 am", t(4, 1, 1))
 
 print("missing it")
 tick(t(4, 6, 41))
@@ -351,6 +375,8 @@ check("the later answer comes by DM", len(said) == 1 and "approved" in said[0] a
 check("and it's done", PC.period_result(PC.find_check(main_id), date(2026, 12, 6), date(2026, 12, 6), DAILY,
                                         PC.submissions())["done"])
 bot.check_fn = verdict(True)
+said = tick(t(7, 9, 30, 30))
+check("the alarm DM", len(said) == 1 and "Good morning" in said[0] and "9:40 AM" in said[0], said)
 discord.user_sends(t(7, 9, 31), same)
 said = tick(t(7, 9, 32))
 check("a photo used before is refused", len(said) == 1 and "already sent" in said[0], said)
@@ -409,9 +435,42 @@ with open(os.path.join(SYNC, "laptop", Alarm_Times.Sync.ALARM), "w", encoding="u
 check("a time the laptop took counts here", Alarm_Times.load().window_on(date(2026, 12, 15), other)[0] == t(15, 8, 15))
 mid = discord.user_says(t(14, 20), "5:00 am")
 discord.now = t(14, 20, 1)
-discord.reply_in_channel("123", "Got it (the laptop said)", reply_to=mid)
+discord.reply_in_channel("123", "Already set (the laptop said)", reply_to=mid)
 said = tick(t(14, 22))
-check("a message the other machine answered isn't answered again", said == [], said)
+check("a message the other machine answered isn't answered again", not any("already set" in x for x in said), said)
+check("the laptop's time is reminded", len(said) == 1 and "8:15 AM" in said[0], said)
+
+print("late wake-ups and the report's wake-up")
+check("a wake-up minutes late is still the one set", Wake.woke_for(t(15, 8, 12), t(15, 8, 15, 24)))
+check("...and one a little early", Wake.woke_for(t(15, 8, 12), t(15, 8, 10, 30)))
+check("one much later or earlier isn't", not Wake.woke_for(t(15, 8, 12), t(15, 8, 40))
+      and not Wake.woke_for(t(15, 8, 12), t(15, 8, 5)) and not Wake.woke_for(None, t(15, 8, 12)))
+tick(t(15, 1))
+check("the PC wakes 3 minutes before the laptop's 8:15", wake.armed == t(15, 8, 12), wake.armed)
+slept = wake.slept
+bot.on_resume(t(15, 8, 15, 24))  # the firmware woke it 3m24s late, as on the real PC on 12/15
+check("a late wake-up is still held", wake.held)
+tick(t(15, 8, 15, 30))
+tick(t(15, 8, 28))
+check("let go after the photo's time", not wake.held)
+check("...and put back to sleep, late wake-up or not", bot.back_to_sleep(t(15, 8, 28, 5)) and wake.slept == slept + 1)
+bot.on_resume(t(15, 8, 47, 3))  # the friend report's scheduled task woke it
+wake.other = {"friend report"}
+tick(t(15, 8, 50))
+check("woken for the report: not asleep while the report holds it", not bot.back_to_sleep(t(15, 8, 50, 5)))
+wake.other = set()
+tick(t(15, 9, 1))
+check("asleep again once the report let go", bot.back_to_sleep(t(15, 9, 1, 5)) and wake.slept == slept + 2)
+bot.on_resume(t(15, 9, 20))
+idle[0] = 30
+tick(t(15, 9, 40))
+check("woken for the report, then used: stays awake", not bot.back_to_sleep(t(15, 9, 40, 5))
+      and wake.slept == slept + 2)
+idle[0] = 99999
+bot.on_resume(t(15, 13))  # woken by something else (a person, Windows)
+tick(t(15, 13, 20))
+check("a wake-up that isn't ours is left to Windows", not bot.back_to_sleep(t(15, 13, 20, 5))
+      and wake.slept == slept + 2)
 
 print("turning it off")
 Alarm.turn_off(datetime(2027, 1, 1, 20))

@@ -23,11 +23,13 @@ off); every machine writes its own and reads both. No names in it, only check id
 
 Every change counts from the next day on, so nothing done in the morning can move that morning's alarm:
   - linked / off: from the day after `at`
-  - a time sent on one day is for the next day (its "at" is when Discord got the message, not when it was read)
+  - a time set on one day is for the next day (set in the GUI's alarm window, or DMed to the bot while that day has
+    none yet: id "discord-<message id>", "at" = when Discord got the message, not when it was read)
 The alarm time of a day without its own is the last one before it.
 
 alarm_bot.json (data/accountability/, this machine only) is what the bot remembers: {"channel_id", "last_seen_id" (the
-last message handled), "read_until" (your DMs were read up to here), "asked" {"day", "at", "final"}}.
+last message handled), "read_until" (your DMs were read up to here), "asked" {"day", "at", "final"}, "told" (the id of
+the last time event it sent a reminder or confirmation for), "woke_you" (the last day it DMed you at the alarm)}.
 '''
 
 LOCAL_PATH = os.path.join(ACCOUNTABILITY_DIR, Sync.ALARM)
@@ -132,6 +134,14 @@ class Alarm:
     def answered(self, day):
         """Whether `day` was given its own alarm time."""
         return any(for_day == day for for_day, _, _, _ in self.times)
+
+    def latest_for(self, day):
+        """(value "HH:MM", event id) of the last time set for `day` itself, or None."""
+        found = None
+        for for_day, at, value, event_id in self.times:
+            if for_day == day and (found is None or at >= found[0]):
+                found = (at, value, event_id)
+        return found[1:] if found else None
 
     def has_event(self, event_id):
         return any(e == event_id for _, _, _, e in self.times)

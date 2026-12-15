@@ -16,7 +16,8 @@ for the 9 AM report) and Alarm.py (all three). Nothing here needs admin or chang
   - hold(reason, want): keep the PC awake (the screen may go off) while any reason wants it. Windows otherwise puts a
     PC that woke on its own back to sleep after about 2 minutes.
   - sleep_now(): put the PC to sleep. Letting go of the hold isn't enough: a PC that woke by itself doesn't reliably go
-    back to sleep on its own. Who calls it makes sure nobody is using the PC.
+    back to sleep on its own (12/15: Windows counted the wake as attended, so its normal "Sleep after" applied, and
+    the PC stayed up for hours). Who calls it (Alarm.AlarmBot.back_to_sleep) makes sure nobody is using the PC.
 '''
 
 ES_CONTINUOUS = 0x80000000
@@ -145,9 +146,16 @@ def sleep_now():
     return False
 
 
-def woke_for(armed, now, slack_minutes=3):
-    """Whether a wake-up noticed at `now` is the one set for `armed`."""
-    return armed is not None and abs(now - armed) <= timedelta(minutes=slack_minutes)
+WAKE_EARLY_MINUTES = 2  # a wake-up noticed this long before the time set still counts as that one...
+WAKE_LATE_MINUTES = 15  # ...and this long after it: on the PC they come minutes late (12/15: set for 7:27, the
+                        # firmware woke it at 7:30:20; the old hibernate wake-ups were ~2.5 minutes late too)
+
+
+def woke_for(armed, now):
+    """Whether a wake-up noticed at `now` is the one set for `armed`. Generous on the late side: a wake-up that
+    isn't recognized is never put back to sleep, and a person who woke it touches the keyboard or mouse anyway."""
+    return (armed is not None
+            and armed - timedelta(minutes=WAKE_EARLY_MINUTES) <= now <= armed + timedelta(minutes=WAKE_LATE_MINUTES))
 
 
 if __name__ == "__main__":  # python Wake.py: can this computer set a wake timer? (set and cancelled right away)

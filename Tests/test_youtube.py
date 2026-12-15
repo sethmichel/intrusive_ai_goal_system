@@ -1,7 +1,7 @@
 """
 v1.8 YouTube before the freedom cutoff (monitoring_system/YouTube.py): what counts (YouTube, not YouTube Music, not
 the allow list's videos and playlists), counting only the browser in front outside work mode before 2 PM, the
-2-minute warning, blocking once the 15 minutes are used up (and the server passing the blocked page's text on),
+2-minute warning, blocking once the 30 minutes are used up (and the server passing the blocked page's text on),
 nothing after 2 PM, and both machines' time added up.
 
     python Tests/test_youtube.py
@@ -107,12 +107,12 @@ check("not blocked yet", guard.url_block_reason(VIDEO, "nav", mon + timedelta(mi
 
 print("the warning and the block")
 start = mon + timedelta(hours=1)
-watch(guard, BROWSER, VIDEO, start, 8.5)
+watch(guard, BROWSER, VIDEO, start, YOUTUBE_MORNING_MINUTES - 6.5)
 check("the 2-minute warning came", any("2 minutes of YouTube left" in t for _, t in ui.messages), ui.messages)
-watch(guard, BROWSER, VIDEO, start + timedelta(minutes=9), 2)
+watch(guard, BROWSER, VIDEO, start + timedelta(minutes=YOUTUBE_MORNING_MINUTES - 6), 2)
 check("used up: a popup says so", any(title == "YouTube is used up" for title, _ in ui.messages), ui.messages)
 check("each popup once", len(ui.messages) == 2, ui.messages)
-later = start + timedelta(minutes=20)
+later = start + timedelta(minutes=YOUTUBE_MORNING_MINUTES + 5)
 reason = guard.url_block_reason(VIDEO, "heartbeat", later)
 check("YouTube blocked (heartbeats too)", reason is not None and reason[0] == YouTube.BLOCK_REASON, reason)
 check("the blocked page's text names the cutoff", reason is not None and "2:00 PM" in reason[1], reason)
@@ -139,9 +139,9 @@ other = os.path.join(SCRATCH, "data", "youtube", "other.csv")
 YouTube.Sync.all_paths = lambda name, local: [("pc", local), ("laptop", other)]
 os.makedirs(os.path.dirname(other), exist_ok=True)
 with open(other, "w", encoding="utf-8") as f:
-    f.write("date,start,end,seconds,session\n2026-12-09,2026-12-09T08:00:00,2026-12-09T08:14:00,840,youtube\n")
+    f.write(f"date,start,end,seconds,session\n2026-12-09,2026-12-09T08:00:00,2026-12-09T08:{YOUTUBE_MORNING_MINUTES - 1:02d}:00,{(YOUTUBE_MORNING_MINUTES - 1) * 60},youtube\n")
 wed = datetime(2026, 12, 9, 9, 0)
-check("14 minutes on the laptop", abs(YouTube.seconds_today(wed) - 840) < 1, YouTube.seconds_today(wed))
+check("all but a minute on the laptop", abs(YouTube.seconds_today(wed) - (YOUTUBE_MORNING_MINUTES - 1) * 60) < 1, YouTube.seconds_today(wed))
 watch(guard, BROWSER, VIDEO, wed, 1.5)
 check("then a minute here: used up", guard.url_block_reason(VIDEO, "nav", wed + timedelta(minutes=2)) is not None)
 
