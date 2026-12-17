@@ -24,7 +24,7 @@ You'll need to inspect the code base before using to confirm exactly what does a
 - **Phone notifications**: The user will be notified about different things. They will also be told when a violation happens and exactly what the Discord message will say.
 - **Multiple-machine sync**: Use the program on multiple computers and they'll sync data.
 - **Low compute requirements**: This program never causes spikes in computer usage, even with the human detection system (it just checks whether there's a person in the camera view).
-- **Update Window Mode**: Since the program is so hard to turn off, the user can enter 'update mode' which disables the lockdown features for 2 hours. This counts as a violation and sends a Discord message because it's a vulnerability that can be abused.
+- **Update Window Mode**: Since the program is so hard to turn off, the user can enter 'update mode' which disables the lockdown features for 4 hours. This counts as a violation and sends a Discord message because it's a vulnerability that can be abused.
 - **auto wakes up your computer**: the code wakes up the computer around 13 minutes before your violation report goes out, so that it send it on time. then windows itself should put your computer back to sleep unless you start using it. 
 - **Optional Secretcy**: The program never reveals any info about goals, checks, photos, or anything unless you approve it in settings. Only reason it'd be annoying to have everything you do sent to your friend with no context. example: the discord message will say like "subgoal #3" or "check #4", or you can set it to say their actual names.
 

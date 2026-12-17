@@ -22,6 +22,8 @@ logged), one "key=value" per line:
                                 (AI_Addition.py, v1.7) and reads your yes/no reply, and (v1.8) sends you a copy of
                                 every report your friend gets, labeled as a copy (Violations.py), and (v1.8) asks for
                                 tomorrow's alarm and takes the morning's photo (Alarm.py). Nothing else goes to you.
+                                Every message to you starts with an @-mention of you (this id), so it pings you;
+                                the friend's messages never mention anyone.
   your own words, put above each kind of violation in the report (all optional; write \\n for a line break):
     failed_workgoal_message=...   missed / unset work goals, no 5-hour day in a week
     app_exited_out_message=...    the tracker was shut off (killed) outside an update window
@@ -145,9 +147,18 @@ def user_dm_ready():
     return bool(_token() and load_user_id())
 
 
+def _to_user(user, text, limit=MAX_MESSAGE_LENGTH):
+    """A message to you: @-mentions you first, so Discord pings you, and allows no other ping (a mention needs your
+    id; a name typed after an @ doesn't ping anyone). user None: the text as it is."""
+    if not user:
+        return {"content": text[:limit]}
+    mention = f"<@{user}> "
+    return {"content": mention + text[:limit - len(mention)], "allowed_mentions": {"users": [user]}}
+
+
 def send_to_user(text):
-    """DM YOU (user_snowflake_id, never the friend). Returns (ok, why, channel id, id of the last message sent).
-    Never raises."""
+    """DM YOU (user_snowflake_id, never the friend), each message @-mentioning you. Returns (ok, why, channel id, id
+    of the last message sent). Never raises."""
     token, user = _token(), load_user_id()
     if not token or not user:
         why = f"the Discord info file has no {USER_KEY if token else TOKEN_KEY}"
@@ -158,8 +169,8 @@ def send_to_user(text):
         if not channel_id:
             return False, "Discord didn't open a DM channel", None, None
         message_id = None
-        for piece in split_text(text, MAX_MESSAGE_LENGTH):
-            message_id = _post(token, f"/channels/{channel_id}/messages", {"content": piece}).get("id")
+        for piece in split_text(text, MAX_MESSAGE_LENGTH - len(f"<@{user}> ")):
+            message_id = _post(token, f"/channels/{channel_id}/messages", _to_user(user, piece)).get("id")
     except urllib.error.HTTPError as e:
         why = _describe_http_error(e)
     except (urllib.error.URLError, OSError, ValueError) as e:
@@ -173,11 +184,11 @@ def send_to_user(text):
 
 def reply_in_channel(channel_id, text, reply_to=None):
     """Post in a DM channel the bot already has with you (an answer to your reply; reply_to: the id of the message
-    it answers, shown as a Discord reply). Returns ok."""
+    it answers, shown as a Discord reply), @-mentioning you. Returns ok."""
     token = _token()
     if not token:
         return False
-    payload = {"content": text[:MAX_MESSAGE_LENGTH]}
+    payload = _to_user(load_user_id(), text)
     if reply_to:
         payload["message_reference"] = {"message_id": str(reply_to), "fail_if_not_exists": False}
     try:

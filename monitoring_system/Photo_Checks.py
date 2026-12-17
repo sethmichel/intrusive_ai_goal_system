@@ -17,6 +17,7 @@ from Config import (
     PHOTO_CHECK_BETA_DAYS,
     PHOTO_CHECK_DELETE_AFTER_MONTHS,
     PHOTO_CHECK_DIR,
+    PHOTO_CHECK_FREE_EDIT_HOURS,
     PHOTO_CHECK_FUTURE_SLACK_MINUTES,
     PHOTO_CHECK_MAX_EVERY,
     PHOTO_CHECK_MIN_CONFIDENCE,
@@ -56,6 +57,12 @@ A check:
     can be made (or its prompt changed). Kept in the sync folder, renamed. Their fingerprints can't be sent as proof.
   - beta (chosen when it's made, PHOTO_CHECK_BETA_DAYS days): missing it isn't a violation and editing it is free;
     deleting it is still a violation. After that it's a normal check.
+  - the first PHOTO_CHECK_FREE_EDIT_HOURS (free_edit_until): everything can be changed for free, in beta or not, to
+    fix a mistake made when making it: the schedule, due time, prompt and example photos, and only in this window
+    the name (renaming it needs the prompt and example photos tested again, Claude sees the name) and beta. Beta
+    turned on counts from when the check was made (its periods missed before then aren't violations, recheck
+    withdraws one not reported yet); turned off, it ends right then. The other rules stay (the alarm's lock, a
+    schedule change starting a new period, a due time change applying from the next period on).
   - due time (optional, v1.8 step c): the time of day the period's last photo is due on the period's last day,
     "HH:MM"; none = midnight at the end of that day (checks made before due times existed have none). A period's
     deadline is its last day at the due time. A photo has to be sent before the deadline (one taken on the last day
@@ -95,8 +102,10 @@ own and reads both:
                                           created: "name", "number", "beta", "schedule", "prompt", "good_sample",
                                           "bad_sample", "reveal_name", "due_time"; edited: any of "schedule",
                                           "prompt", "good_sample", "bad_sample", "reveal_name", "due_time" (null =
-                                          back to midnight)}]}   schedule = {"unit": day|week|month, "every", "times",
-                                          "every_day"}; a sample = {"device", "file", "hash"}
+                                          back to midnight), "name", "beta" (the last two only in the first
+                                          PHOTO_CHECK_FREE_EDIT_HOURS, ignored after)}]}
+                                          schedule = {"unit": day|week|month, "every", "times", "every_day"};
+                                          a sample = {"device", "file", "hash"}
   photo_check_submissions_SECRETS.json  {"submissions": [{"id", "check", "device", "submitted_at", "taken_at",
                                           "hash", "status": approved|rejected|pending, "reason", "confidence",
                                           "checked_at", "tries", "pending_file", "source" ("discord": DMed to the
@@ -380,11 +389,12 @@ def _sample(raw):
 
 
 def load_checks(include_deleted=False):
-    """Every check, by number. Each is a dict: id, number, label ('#3'), name, created_at, beta_until, device,
-    schedule (now), segments [(start day, schedule)], prompt, good_sample, bad_sample, sample_hashes, reveal_name,
-    due_time (now: "HH:MM" or None = midnight), due_times [(from, due time)] (every value it had, oldest first),
-    deleted_at, delete_in_beta, edits [(event, [changed: "schedule" / "prompt" / "due_time"], in beta, old schedule,
-    old due time)], readded_from, alarm (the Alarm_Times.Alarm if the check was ever linked to it, else None)."""
+    """Every check, by number. Each is a dict: id, number, label ('#3'), name, created_at, beta (on now), beta_until,
+    device, schedule (now), segments [(start day, schedule)], prompt, good_sample, bad_sample, sample_hashes,
+    reveal_name, due_time (now: "HH:MM" or None = midnight), due_times [(from, due time)] (every value it had, oldest
+    first), deleted_at, delete_in_beta, edits [(event, [changed: "schedule" / "prompt" / "due_time" / "name" / "beta"],
+    free (in beta or in the first PHOTO_CHECK_FREE_EDIT_HOURS), old schedule, old due time)], readded_from, alarm
+    (the Alarm_Times.Alarm if the check was ever linked to it, else None)."""
     alarm = Alarm_Times.load()
     links = [{"id": e["id"], "check": e["check"], "at": e["at"], "type": ALARM_LINKED, "from": first}
              for first, linked, e in alarm.links if linked is not None]
@@ -400,6 +410,7 @@ def load_checks(include_deleted=False):
             good, bad = _sample(e.get(GOOD)), _sample(e.get(BAD))
             checks[cid] = {
                 "id": cid, "number": int(e.get("number") or 0), "name": name, "created_at": at,
+                "beta": bool(e.get("beta")),
                 "beta_until": at + timedelta(days=PHOTO_CHECK_BETA_DAYS) if e.get("beta") else at,
                 "device": e.get("device"), "schedule": schedule, "segments": [(at.date(), schedule)],
                 "prompt": str(e.get("prompt") or ""), GOOD: good, BAD: bad,
@@ -415,6 +426,17 @@ def load_checks(include_deleted=False):
             continue  # nothing changes a deleted check (or one whose "created" hasn't arrived yet)
         if kind == EDITED:
             changed, old_schedule, old_due = [], check["schedule"], check["due_time"]
+            free = at < check["beta_until"] or at < free_edit_until(check)
+            if at < free_edit_until(check):  # name and beta: only in the first hours (edit_check refuses them after)
+                name = str(e.get("name") or "").strip()
+                if name and name != check["name"]:
+                    check["name"] = name
+                    changed.append("name")
+                if isinstance(e.get("beta"), bool) and e["beta"] != check["beta"]:
+                    check["beta"] = e["beta"]  # on: from when it was made; off: it ends now
+                    check["beta_until"] = (check["created_at"] + timedelta(days=PHOTO_CHECK_BETA_DAYS) if e["beta"]
+                                           else at)
+                    changed.append("beta")
             schedule = _clean_schedule(e.get("schedule"))
             if schedule is not None and schedule != check["schedule"]:
                 check["schedule"] = schedule
@@ -442,7 +464,7 @@ def load_checks(include_deleted=False):
                     check["due_time"] = due
                     check["due_times"].append((at, due))
                     changed.append("due_time")
-            check["edits"].append((e, changed, at < check["beta_until"], old_schedule, old_due))
+            check["edits"].append((e, changed, free, old_schedule, old_due))
         elif kind == ALARM_LINKED:  # the alarm's time replaces its due time (and it has none if it's unlinked later)
             if check["due_time"] is not None:
                 check["due_time"] = None
@@ -466,6 +488,15 @@ def find_check(check_id, include_deleted=False):
 
 def in_beta(check, now):
     return now < check["beta_until"]
+
+
+def free_edit_until(check):
+    """Until when anything about the check can be changed for free, in beta or not."""
+    return check["created_at"] + timedelta(hours=PHOTO_CHECK_FREE_EDIT_HOURS)
+
+
+def in_free_edit(check, now):
+    return now < free_edit_until(check)
 
 
 def report_label(check):
@@ -628,8 +659,9 @@ def prompt_problem(prompt):
     return None
 
 
-def name_status(name):
-    """(problem or None, the deleted check it re-adds or None) for a new check's name."""
+def name_status(name, renaming=None):
+    """(problem or None, the deleted check it re-adds or None) for a new check's name, or for `renaming` (a check)'s
+    new name: a deleted check's name is refused for a rename (re-adding it is only for a new check, and reported)."""
     name = (name or "").strip()
     if not name:
         return "Give the check a name.", None
@@ -640,9 +672,13 @@ def name_status(name):
         return "The name needs at least one letter or number.", None
     readded = None
     for c in load_checks(include_deleted=True):
+        if renaming is not None and c["id"] == renaming["id"]:
+            continue
         if normalize_name(c["name"]) == key:
             if c["deleted_at"] is None:
                 return f"There's already a check with this name (photo check {c['label']}).", None
+            if renaming is not None:
+                return f"A deleted check had this name (photo check {c['label']}). Pick another one.", None
             readded = c
     return None, readded
 
@@ -702,23 +738,39 @@ def create_check(name, schedule, beta, prompt, good_path, bad_path, now=None, re
 
 def edit_costs(check, now):
     """Whether changing this check's schedule, prompt or due time now goes in the friend's report."""
-    return not in_beta(check, now)
+    return not in_beta(check, now) and not in_free_edit(check, now)
 
 
 KEEP = object()  # edit_check's due_time: leave it as it is
 
 
 def edit_check(check_id, schedule=None, prompt=None, good_path=None, bad_path=None, now=None, reveal_name=None,
-               due_time=KEEP):
-    """Change a check. due_time: "HH:MM", None (back to midnight) or KEEP. Returns the list of changes that go in
-    the friend's report (out of beta: "schedule", "prompt", "due_time"; showing or hiding the name is always free).
+               due_time=KEEP, name=None, beta=None):
+    """Change a check. due_time: "HH:MM", None (back to midnight) or KEEP. name / beta: only in the first
+    PHOTO_CHECK_FREE_EDIT_HOURS (None: unchanged). Returns the list of changes that go in the friend's report (out
+    of beta and past the first hours: "schedule", "prompt", "due_time"; showing or hiding the name is always free).
     Raises ValueError with a readable reason."""
     now = now or datetime.now()
     check = find_check(check_id)
     if check is None:
         raise ValueError("That check doesn't exist anymore.")
     event = {"id": uuid.uuid4().hex, "check": check_id, "type": EDITED, "at": _iso(now), "device": DEVICE}
-    changed = []
+    changed, free_only = [], []
+    too_late = (f"can only be changed in the first {PHOTO_CHECK_FREE_EDIT_HOURS} hours after the check was made "
+                f"(until {day_label(free_edit_until(check).date())} {clock(free_edit_until(check))})")
+    if name is not None and name.strip() != check["name"]:
+        if not in_free_edit(check, now):
+            raise ValueError(f"The name {too_late}.")
+        problem, _ = name_status(name, renaming=check)
+        if problem:
+            raise ValueError(problem)
+        event["name"] = name.strip()
+        free_only.append("name")
+    if beta is not None and bool(beta) != check["beta"]:
+        if not in_free_edit(check, now):
+            raise ValueError(f"Whether it's in beta {too_late}.")
+        event["beta"] = bool(beta)
+        free_only.append("beta on" if beta else "beta off")
     if is_alarm_check(check, now):
         if schedule is not None and _clean_schedule(schedule) != check["schedule"]:
             raise ValueError(alarm_locked_text(check, "given another schedule"))
@@ -747,13 +799,14 @@ def edit_check(check_id, schedule=None, prompt=None, good_path=None, bad_path=No
     reveal = reveal_name is not None and bool(reveal_name) != check["reveal_name"]
     if reveal:
         event["reveal_name"] = bool(reveal_name)
-    if not changed and not good_path and not bad_path and not reveal:
+    if not changed and not free_only and not good_path and not bad_path and not reveal:
         raise ValueError("Nothing was changed.")
     _write_event(event)
-    what = [c.replace("_", " ") for c in changed] + (["example photos"] if good_path or bad_path else [])
+    what = [c.replace("_", " ") for c in changed] + free_only + (["example photos"] if good_path or bad_path else [])
     if reveal:
         what.append("name shown in the report" if reveal_name else "name hidden in the report")
-    log(f"photo check {check['label']} edited ({', '.join(what)}{', in beta' if in_beta(check, now) else ''})")
+    when = (", in beta" if in_beta(check, now) else "") + (", in its first hours" if in_free_edit(check, now) else "")
+    log(f"photo check {check['label']} edited ({', '.join(what)}{when})")
     return changed if edit_costs(check, now) else []
 
 
@@ -1108,13 +1161,14 @@ def judge(now=None):
 
 
 def change_violations(check, oldest=None):
-    """[(key, text, when)] of the check's costly changes (schedule / prompt / due time edits out of beta, its delete,
-    re-adding a deleted name), from `oldest` (a date) on. The text uses the check's current report_label."""
+    """[(key, text, when)] of the check's costly changes (schedule / prompt / due time edits out of beta and past its
+    first PHOTO_CHECK_FREE_EDIT_HOURS, its delete, re-adding a deleted name), from `oldest` (a date) on. The text uses
+    the check's current report_label."""
     label = report_label(check)
     found = []
-    for event, changed, beta, old_schedule, old_due in check["edits"]:
+    for event, changed, free, old_schedule, old_due in check["edits"]:
         at = _parse(event["at"])
-        if beta or (oldest is not None and at.date() < oldest):
+        if free or (oldest is not None and at.date() < oldest):
             continue
         if "schedule" in changed:
             new = _clean_schedule(event.get("schedule"))
@@ -1161,6 +1215,8 @@ def recheck(violation, now):
     period = next((p for p in periods(check, last) if p[0] == first and p[1] == last), None)
     if period is None:
         return violation.get("text")
+    if is_beta_period(check, first, last):
+        return None  # beta was turned on in the check's first hours: as if it had been made in beta
     result = period_result(check, first, last, period[2], submissions())
     if result["done"]:
         return None
@@ -1258,7 +1314,8 @@ Beta
 - In beta, missing it isn't reported and changing it is free. Deleting it is still reported.
 
 Changing and deleting
-- Changing a check's schedule goes in your friend's report. The new schedule starts the day you change it (that day's period is its first), and the period it cut short isn't judged.
+- For the first {PHOTO_CHECK_FREE_EDIT_HOURS} hours after you make a check, changing it is free, in beta or not, so a mistake can be fixed: its schedule, due time, prompt and example photos, and (only in those hours) its name and whether it's in beta. A new name has to pass the prompt and example photo tests again. Beta turned on counts from when the check was made; turned off, it ends right then. A change still takes effect the way it says below (a new schedule starts that day, a new due time the next period); it just isn't reported. Deleting is still reported.
+- After that, changing a check's schedule goes in your friend's report (unless it's in beta). The new schedule starts the day you change it (that day's period is its first), and the period it cut short isn't judged.
 - Changing its due time goes in your friend's report too, and the new due time only applies from the next period on (the period you change it in keeps its old one).
 - Changing its prompt goes in your friend's report too, and the new prompt has to pass Claude's review and the example photo test again. You can replace the example photos on the same screen (the old ones are deleted).
 - A check can be deleted only {months} month after it was made (any time in beta), and deleting goes in your friend's report.

@@ -151,6 +151,26 @@ info(bot_token="x", user_snowflake_id="222", friend_snowflake_id="")
 ok, why = Discord_Notifier.send_message("Example")
 check("no friend id: not sent, the reason names it", not ok and "friend_snowflake_id" in why and not requests, why)
 check("messages to the user don't need the friend's id", Discord_Notifier.send_to_user("Example")[0])
+sent = requests[-1][1]
+check("a message to the user @-mentions them first, and pings no one else",
+      sent["content"] == "<@222> Example" and sent["allowed_mentions"] == {"users": ["222"]}, sent)
+Discord_Notifier.send_to_user("x" * 2500)
+pieces = [p for path, p in requests[-2:]]
+check("a long message to the user: every piece mentions them and fits Discord's limit",
+      all(p["content"].startswith("<@222> ") and len(p["content"]) <= Discord_Notifier.MAX_MESSAGE_LENGTH
+          for p in pieces) and sum(p["content"].count("x") for p in pieces) == 2500, [len(p["content"]) for p in pieces])
+Discord_Notifier.reply_in_channel("999", "An answer", reply_to="5")
+sent = requests[-1][1]
+check("an answer to the user mentions them too",
+      sent["content"] == "<@222> An answer" and sent["message_reference"]["message_id"] == "5", sent)
+before = len(requests)
+info(bot_token="x", user_snowflake_id="222", friend_snowflake_id="111")
+Discord_Notifier.send_message("Example report")
+friend_posts = [p for path, p in requests[before:] if path.endswith("/messages")]
+check("the friend's message mentions no one", friend_posts and all("<@" not in p["content"] and
+                                                                  "allowed_mentions" not in p for p in friend_posts),
+      friend_posts)
+info(bot_token="x", user_snowflake_id="222", friend_snowflake_id="")
 info(bot_token="x", user_snowflake_id="222", friend_snowflake_id="abc")
 check("a friend id that isn't a number is a problem", "isn't a number" in Discord_Notifier.friend_problem())
 

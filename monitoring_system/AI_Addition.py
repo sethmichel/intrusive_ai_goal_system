@@ -54,7 +54,7 @@ to Saturday) needs at least one 5-hour work day.
 The report never says what the goal is; don't guess at it.
 - They jokingly call the program their "malware". It isn't: they wrote it, for themselves.
 - The program is built to be hard to quit: closing it is reported, and the only allowed way to stop it is a \
-2-hour "update window" for fixing the program, which is reported too.
+4-hour "update window" for fixing the program, which is reported too.
 - Each morning at 9 AM, the friend gets a Discord message listing every rule broken since the last one.
 
 Write ONE of these, your choice:

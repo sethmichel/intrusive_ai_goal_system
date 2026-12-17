@@ -23,7 +23,7 @@ if you want it always visible.
   change), first open an update window from a terminal at the repo root:
   `python UPDATE_WINDOW.py start` (not during work mode; it goes in your friend's next
   report, so keep them rare). Then end **ActivityTracker.exe** in Task Manager and have it
-  running again within the 2 hours. Ending it outside an update window goes in your
+  running again within the 4 hours. Ending it outside an update window goes in your
   friend's report (crashes, shutdowns and power cuts don't; see
   `monitoring_system/Run_Guard.py`). A running work mode session resumes at the next
   start, credited up to its last save (every 15 seconds).

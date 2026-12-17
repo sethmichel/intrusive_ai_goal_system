@@ -245,6 +245,7 @@ POMODORO_MAX_SECONDS = 12 * 3600
 # Each check has its own name, schedule and prompt (all made on the GUI's Misc > Photo Checks screen, stored in the
 # sync folder). A period that ends without enough approved photos is a violation (except in beta).
 PHOTO_CHECK_BETA_DAYS = 14  # a check made "in beta" stays in beta this long: missing it isn't reported, edits are free
+PHOTO_CHECK_FREE_EDIT_HOURS = 24  # this long after a check is made, anything about it can be changed for free, beta or not
 PHOTO_CHECK_DELETE_AFTER_MONTHS = 1  # a check out of beta can only be deleted this long after it was made
 PHOTO_CHECK_MIN_CONFIDENCE = 65  # Claude has to pass a photo AND be at least this sure (0-100)
 PHOTO_CHECK_PROMPT_MIN_CHARS = 350  # a check's prompt for Claude: at least this long...
@@ -320,6 +321,6 @@ BOOT_EVENT_MARGIN_SECONDS = 180  # events this close before a boot belong to the
 STARTUP_GRACE_SECONDS = 600  # after the PC went down: signed in this long without the tracker running = a violation
 
 # ── update window (Update_Window.py): `python UPDATE_WINDOW.py start` ──
-UPDATE_WINDOW_HOURS = 2  # quitting / restarting the tracker is allowed for this long (code updates, bug fixes)
+UPDATE_WINDOW_HOURS = 4  # quitting / restarting the tracker is allowed for this long (code updates, bug fixes)
 UPDATE_WINDOW_HISTORY_IN_REPORT = 3  # the friend's report lists this many earlier windows
 UPDATE_WINDOW_TELLS_FRIEND = True  # opening one is put in the friend's next report

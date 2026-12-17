@@ -1341,6 +1341,8 @@ class PhotoChecksScreen(ttk.Frame):
                 state = "Active" + (f" (can be deleted from {day_label(allowed_at.date())})"
                                     if allowed_at > now else "")
                 state_style = "TLabel"
+            if Photo_Checks.in_free_edit(check, now):
+                state += f"; free to edit until {when_label(Photo_Checks.free_edit_until(check), today)}"
             need = Photo_Checks.describe_need(check, st, now)
             if st["done"]:
                 period_style = "Good.TLabel"
@@ -1476,9 +1478,18 @@ class CheckDialog(tk.Toplevel):
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
         r = 0
+        # the check's first hours: anything can be changed for free, the name and beta too
+        self.free = check is not None and Photo_Checks.in_free_edit(check, datetime.now())
         if check is not None:
-            ttk.Label(body, text="Edits may result in violations in your friend's report.", style="Error.TLabel").grid(
-                row=r, column=0, columnspan=3, sticky="w", pady=(0, 8))
+            if self.free:
+                until = Photo_Checks.free_edit_until(check)
+                banner, banner_style = (f"Free to change anything until {when_label(until, datetime.now().date())} "
+                                        f"(the first {Photo_Checks.PHOTO_CHECK_FREE_EDIT_HOURS} hours after it was "
+                                        f"made), in beta or not.", "Good.TLabel")
+            else:
+                banner, banner_style = "Edits may result in violations in your friend's report.", "Error.TLabel"
+            ttk.Label(body, text=banner, style=banner_style).grid(row=r, column=0, columnspan=3, sticky="w",
+                                                                   pady=(0, 8))
             r += 1
 
         def section(text):
@@ -1495,15 +1506,17 @@ class CheckDialog(tk.Toplevel):
 
         section("1. The check")
         ttk.Label(body, text="Name:").grid(row=r, column=0, sticky="w", pady=2)
-        if check is None:
-            self.name_var = tk.StringVar()
+        if check is None or self.free:
+            self.name_var = tk.StringVar(value=check["name"] if check else "")
             name = ttk.Entry(body, textvariable=self.name_var, width=50)
             name.grid(row=r, column=1, sticky="w")
-            name.focus_set()
+            if check is None:
+                name.focus_set()
             self.name_var.trace_add("write", lambda *_: self._invalidate(prompt=True))
         else:
             self.name_var = tk.StringVar(value=check["name"])
-            ttk.Label(body, text=f"{check['name']}  (names can't be changed)").grid(row=r, column=1, sticky="w")
+            ttk.Label(body, text=f"{check['name']}  (names can't be changed after the first "
+                                 f"{Photo_Checks.PHOTO_CHECK_FREE_EDIT_HOURS} hours)").grid(row=r, column=1, sticky="w")
         r += 1
         ttk.Label(body, text="Due:").grid(row=r, column=0, sticky="w", pady=2)
         due = ttk.Frame(body)
@@ -1553,20 +1566,27 @@ class CheckDialog(tk.Toplevel):
                 box.configure(state="disabled")
             note("Linked to your wake-up alarm: its schedule and due time can't be changed (Home > Alarm links another "
                  "check).")
-        if check is None:
-            self.beta_var = tk.BooleanVar(value=True)
-            ttk.Checkbutton(body, text=f"Start in beta ({Photo_Checks.PHOTO_CHECK_BETA_DAYS} days: missing it isn't "
-                                       f"reported and changes are free; deleting it is still a violation)",
-                            variable=self.beta_var).grid(row=r, column=0, columnspan=3, sticky="w", pady=2)
+        if check is None or self.free:
+            self.beta_var = tk.BooleanVar(value=True if check is None else check["beta"])
+            beta_text = (f"Start in beta ({Photo_Checks.PHOTO_CHECK_BETA_DAYS} days: missing it isn't reported and "
+                         f"changes are free; deleting it is still a violation)" if check is None else
+                         f"In beta ({Photo_Checks.PHOTO_CHECK_BETA_DAYS} days from when it was made: missing it isn't "
+                         f"reported; turned off, beta ends right away)")
+            ttk.Checkbutton(body, text=beta_text, variable=self.beta_var).grid(row=r, column=0, columnspan=3,
+                                                                               sticky="w", pady=2)
             r += 1
-        else:
+        if check is not None:
             now = datetime.now()
-            costs = Photo_Checks.edit_costs(check, now)
-            note(("Out of beta: changing the schedule, the due time or the prompt goes in your friend's report (one "
-                  "item each). A new schedule starts today; the period it cuts short isn't judged. A new due time "
-                  "applies from the next period on.") if costs else
-                 f"In beta until {when_label(check['beta_until'], now.date())}: changes are free (a new due time "
-                 f"still applies from the next period on).")
+            if self.free:
+                note("A new schedule starts today (the period it cuts short isn't judged); a new due time applies from "
+                     "the next period on. A new name needs the prompt and example photos tested again.")
+            elif Photo_Checks.edit_costs(check, now):
+                note("Out of beta: changing the schedule, the due time or the prompt goes in your friend's report (one "
+                     "item each). A new schedule starts today; the period it cuts short isn't judged. A new due time "
+                     "applies from the next period on.")
+            else:
+                note(f"In beta until {when_label(check['beta_until'], now.date())}: changes are free (a new due time "
+                     f"still applies from the next period on).")
         self.reveal_var = tk.BooleanVar(value=bool(check and check["reveal_name"]))
         ttk.Checkbutton(body, text="Show name in report (your friend's report says this check's name instead of its "
                                    "number; free to change any time)",
@@ -1673,11 +1693,19 @@ class CheckDialog(tk.Toplevel):
     def _photos_changed(self):
         return self.check is None or any(self.paths.values())
 
+    def _name_changed(self):
+        """A check renamed in its first hours (Claude sees the name, so the prompt and photos are tested again)."""
+        return self.check is not None and self.name_var.get().strip() != self.check["name"]
+
+    def _beta_changed(self):
+        return self.check is not None and self.free and bool(self.beta_var.get()) != self.check["beta"]
+
     def _stage(self):
         """"prompt" (test it with Claude), "photos" (test the example photos), or "save"."""
-        if self._prompt_changed() and not self.prompt_ok:
+        review = self._prompt_changed() or self._name_changed()
+        if review and not self.prompt_ok:
             return "prompt"
-        if (self._prompt_changed() or self._photos_changed()) and not self.photos_ok:
+        if (review or self._photos_changed()) and not self.photos_ok:
             return "photos"
         return "save"
 
@@ -1757,8 +1785,8 @@ class CheckDialog(tk.Toplevel):
             messagebox.showerror(self.title(), str(e), parent=self)
             return
         name = self.name_var.get().strip()
-        if self.check is None:
-            problem, _ = Photo_Checks.name_status(name)
+        if self.check is None or self._name_changed():
+            problem, _ = Photo_Checks.name_status(name, renaming=self.check)
             if problem:
                 messagebox.showerror(self.title(), problem, parent=self)
                 return
@@ -1861,20 +1889,26 @@ class CheckDialog(tk.Toplevel):
                     costly.append("the prompt")
                 reveal = bool(self.reveal_var.get())
                 reveal_changed = reveal != self.check["reveal_name"]
-                if not costly and not self._photos_changed() and not reveal_changed:
+                renamed, beta_changed = self._name_changed(), self._beta_changed()
+                if not (costly or self._photos_changed() or reveal_changed or renamed or beta_changed):
                     messagebox.showinfo(self.title(), "Nothing was changed.", parent=self)
                     return
                 reported = costly if Photo_Checks.edit_costs(self.check, now) else []
                 text = (f"Changing {' and '.join(reported)} goes in your friend's report "
                         f"({len(reported)} item{'s' if len(reported) != 1 else ''})." if reported else
-                        "This is free (in beta, or only the example photos or showing the name changed).")
+                        "This is free (its first hours, in beta, or only the example photos or showing the name "
+                        "changed).")
+                if beta_changed and not self.beta_var.get():
+                    text += "\n\nBeta ends now: from now on a missed period goes in your friend's report."
                 if not messagebox.askyesno(self.title(), f"Save the changes to photo check {self.check['label']}?"
                                                          f"\n\n{text}", parent=self):
                     return
                 Photo_Checks.edit_check(self.check["id"], schedule=schedule,
                                         prompt=prompt if self._prompt_changed() else None,
                                         good_path=self.paths[Photo_Checks.GOOD], bad_path=self.paths[Photo_Checks.BAD],
-                                        now=now, reveal_name=reveal, due_time=due_time)
+                                        now=now, reveal_name=reveal, due_time=due_time,
+                                        name=name if renamed else None,
+                                        beta=bool(self.beta_var.get()) if beta_changed else None)
                 message = f"Photo check {self.check['label']} was changed."
         except (ValueError, Photos.PhotoError, OSError) as e:
             messagebox.showerror(self.title(), str(e), parent=self)

@@ -398,6 +398,72 @@ check("in beta: a due time change is free", PC.edit_check(beta_due, due_time="18
       == [])
 check("old checks without a due time: midnight", PC.find_check(weekly_id)["due_time"] is None)
 
+print("the first 24 hours: anything can be changed for free")
+made = datetime(2027, 2, 1, 8, 0)  # Monday
+fix_id = new_check("Example wrong schedule", {"unit": "week", "every": 3, "times": 1}, made, "19:00")
+check("free to edit until 24 hours after it was made",
+      PC.free_edit_until(PC.find_check(fix_id)) == made + timedelta(hours=24) and
+      not PC.edit_costs(PC.find_check(fix_id), made + timedelta(hours=23)))
+check("...and not after", PC.edit_costs(PC.find_check(fix_id), made + timedelta(hours=24)))
+changes = PC.edit_check(fix_id, schedule=DAILY, prompt=PROMPT + " Fixed.", due_time="20:00",
+                        now=made + timedelta(hours=2))
+check("not in beta, 2 hours in: schedule + prompt + due time changes are free", changes == [], changes)
+PC.judge(made + timedelta(hours=2, minutes=5))
+edit_id = PC.find_check(fix_id)["edits"][-1][0]["id"]
+check("...and not violations", not any(k.endswith(edit_id) for k in keys()), keys())
+check("the schedule is the new one", PC.find_check(fix_id)["schedule"]["unit"] == "day")
+PC.edit_check(fix_id, name="Example right schedule", now=made + timedelta(hours=3))
+c = PC.find_check(fix_id)
+check("renamed in its first hours", c["name"] == "Example right schedule", c["name"])
+for taken, why in (("example_daily_due", "an existing check's name"), ("Shown thing", "a deleted check's name")):
+    try:
+        PC.edit_check(fix_id, name=taken, now=made + timedelta(hours=4))
+        check(f"renaming to {why} is refused", False)
+    except ValueError as e:
+        check(f"renaming to {why} is refused", True, e)
+check("its old name is free again", PC.name_status("Example wrong schedule")[0] is None)
+try:
+    PC.edit_check(fix_id, name="Too late", now=made + timedelta(hours=25))
+    check("renaming after 24 hours is refused", False)
+except ValueError as e:
+    check("renaming after 24 hours is refused", "24 hours" in str(e), e)
+check("the schedule after 24 hours costs again",
+      PC.edit_check(fix_id, schedule=WEEKLY, now=made + timedelta(hours=25)) == ["schedule"])
+
+# beta turned on in the first hours: as if it was made in beta (a miss already recorded is withdrawn)
+early = new_check("Example early miss", DAILY, made, "09:00")
+PC.judge(made + timedelta(hours=1, minutes=6))
+miss_key = PC.period_key(PC.find_check(early), made.date(), made.date())
+check("not in beta: the 9 AM miss is recorded", violation(miss_key) is not None, keys())
+PC.edit_check(early, beta=True, now=made + timedelta(hours=4))
+c = PC.find_check(early)
+check("beta turned on: in beta for 14 days from when it was made",
+      c["beta"] and c["beta_until"] == made + timedelta(days=PC.PHOTO_CHECK_BETA_DAYS))
+check("...and the recorded miss is withdrawn before the report",
+      PC.recheck(violation(miss_key), made + timedelta(hours=5)) is None)
+# beta turned off: it ends right then
+off_id = new_check("Example beta off", DAILY, made, None, beta=True)
+PC.edit_check(off_id, beta=False, now=made + timedelta(hours=6))
+c = PC.find_check(off_id)
+check("beta turned off: it ended when it was turned off",
+      not c["beta"] and c["beta_until"] == made + timedelta(hours=6) and not PC.in_beta(c, made + timedelta(hours=7)))
+PC.judge(made + timedelta(days=1, minutes=10))
+check("...so that day's missed period is a violation",
+      violation(PC.period_key(c, made.date(), made.date())) is not None)
+try:
+    PC.edit_check(off_id, beta=True, now=made + timedelta(hours=30))
+    check("turning beta on after 24 hours is refused", False)
+except ValueError:
+    check("turning beta on after 24 hours is refused", True)
+# a late "beta" or "name" event (written by hand, or by an old version) is ignored after the first hours
+events = Json_Files.read_json(PC.EVENTS_PATH, {})
+events["events"].append({"id": "late1", "check": off_id, "type": "edited", "at": "2027-02-03T08:00:00",
+                         "device": "pc", "beta": True, "name": "Example sneaky"})
+Json_Files.write_json(PC.EVENTS_PATH, events)
+c = PC.find_check(off_id)
+check("name / beta in an event after the first hours are ignored", not c["beta"] and c["name"] == "Example beta off",
+      (c["beta"], c["name"]))
+
 print("the rules text has no gaps")
 text = PC.rules_text()
 check("rules text mentions HEIC, beta, deleting, the free pass", all(w in text for w in ("HEIC", "beta", "deleted",
