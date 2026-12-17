@@ -13,6 +13,14 @@
 #                                         - keeps the Start menu shortcut
 #                                         Also set LOCKDOWN_ON_PC / LOCKDOWN_ON_LAPTOP = True in monitoring_system/Config.py (tray menu
 #                                         gone, tampered browsers closed). See design_docs/v1.5_how_work_mode_works.md, "Turning on lockdown".
+#   .\install_startup.ps1 -WakeForReport   v1.8, the PC only: a second scheduled task "Activity Tracker Report Wake"
+#                                         that wakes the PC from sleep every day at -WakeTime (default 08:47, keep it
+#                                         REPORT_WAKE_MINUTES_BEFORE before DIGEST_HOUR in monitoring_system/Config.py)
+#                                         so the 9 AM friend report goes out on time; the tracker then keeps the PC
+#                                         awake until the report is done (Report_Wake.py) and Windows sleeps again.
+#                                         Also turns on "Allow wake timers" in the power plan (without it no task can
+#                                         wake the PC). No admin needed; installs only this task, nothing else.
+#                                         Remove it with -WakeForReport -Uninstall.
 #   .\install_startup.ps1 -Uninstall    removes the shortcuts, and the task if there is one (that part needs admin)
 #   add -DryRun to any of them to print what would happen without changing anything
 #
@@ -20,9 +28,10 @@
 #   Disable-ScheduledTask -TaskName "Activity Tracker"   then end ActivityTracker.exe in Task Manager.
 #   Enable-ScheduledTask -TaskName "Activity Tracker" afterwards (it starts within a minute).
 
-param([switch]$Uninstall, [switch]$Lockdown, [switch]$DryRun)
+param([switch]$Uninstall, [switch]$Lockdown, [switch]$WakeForReport, [string]$WakeTime = "08:47", [switch]$DryRun)
 
 $TaskName = "Activity Tracker"
+$WakeTaskName = "Activity Tracker Report Wake"
 $launcher = Join-Path $PSScriptRoot "launcher.py"
 $exe = Join-Path $PSScriptRoot "dist\ActivityTracker\ActivityTracker.exe"
 $icon = Join-Path $PSScriptRoot "icon.ico"
@@ -35,6 +44,15 @@ function Test-Admin {
 }
 
 function Get-Task { Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+
+if ($WakeForReport -and $Uninstall) {
+    if (Get-ScheduledTask -TaskName $WakeTaskName -ErrorAction SilentlyContinue) {
+        if ($DryRun) { Write-Host "would unregister scheduled task '$WakeTaskName'" }
+        else { Unregister-ScheduledTask -TaskName $WakeTaskName -Confirm:$false; Write-Host "Removed scheduled task '$WakeTaskName'." }
+    } else { Write-Host "There's no '$WakeTaskName' task." }
+    Write-Host "(""Allow wake timers"" stays on; turn it off in Power Options > Change advanced power settings > Sleep if you want.)"
+    exit 0
+}
 
 if ($Uninstall) {
     foreach ($p in @($startupLnk, $startMenuLnk)) {
@@ -96,6 +114,86 @@ function New-Shortcut($path, $arguments, $description) {
     $lnk.Description = $description
     $lnk.Save()
     Write-Host "Installed: $path"
+}
+
+if ($WakeForReport) {
+    # ── v1.8: wake the PC for the friend's report ──
+    $wake = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact($WakeTime, "HH:mm", [Globalization.CultureInfo]::InvariantCulture,
+                                        [Globalization.DateTimeStyles]::None, [ref]$wake)) {
+        Write-Error "-WakeTime has to be HH:mm (24-hour), like 08:47."; exit 1
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    function Escape-Xml($text) { [Security.SecurityElement]::Escape($text) }
+    # The action only makes sure the tracker is running (--watchdog: a no-op when it is, and it stays off during an
+    # update window). What matters is the wake itself: the running tracker then keeps the PC awake for the report.
+    $wakeXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Activity Tracker: wakes the PC from sleep every morning so the 9 AM friend report goes out on time. The tracker keeps it awake until the report is done, then Windows sleeps again.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-01-01T$($wake.ToString("HH:mm")):00</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+    </CalendarTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$(Escape-Xml $identity.User.Value)</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>true</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$(Escape-Xml $target)</Command>
+      <Arguments>$(Escape-Xml "$baseArgs--watchdog")</Arguments>
+      <WorkingDirectory>$(Escape-Xml $PSScriptRoot)</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"@
+    if ($DryRun) {
+        Write-Host "would turn on ""Allow wake timers"" (plugged in and on battery) in the current power plan"
+        Write-Host "would register scheduled task '$WakeTaskName':"
+        Write-Host $wakeXml
+        exit 0
+    }
+    # "Allow wake timers" = Enable (1) for plugged in and on battery; "Important wake timers only" doesn't cover tasks
+    powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1
+    $acOk = $LASTEXITCODE -eq 0
+    powercfg /setdcvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1
+    powercfg /setactive SCHEME_CURRENT
+    if ($acOk) { Write-Host "Turned on ""Allow wake timers"" in the current power plan." }
+    else { Write-Warning "Couldn't turn on ""Allow wake timers"": turn it on in Power Options > Change advanced power settings > Sleep > Allow wake timers > Enable (or rerun this from an admin PowerShell)." }
+    Register-ScheduledTask -TaskName $WakeTaskName -Xml $wakeXml -Force | Out-Null
+    Write-Host "Registered scheduled task '$WakeTaskName': wakes the PC every day at $($wake.ToString("HH:mm"))."
+    Write-Host "Test it: put the PC to sleep a few minutes before that time (or temporarily rerun with -WakeTime set a few minutes ahead)."
+    exit 0
 }
 
 New-Shortcut $startMenuLnk "$baseArgs--open" "Activity Tracker: goals, work mode + monitoring data"

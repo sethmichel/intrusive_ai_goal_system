@@ -38,6 +38,8 @@ from Pomodoro import Pomodoro
 from Push_Notifier import BlockedContentNotifier
 from Tracker_UI import TrackerUI
 from Work_Mode import WorkMode
+from Work_Push import WorkPush
+from YouTube import YouTubeGuard
 
 '''
 main entry point/orchestrator. It runs the polling loop: checks the active window every 3s, detects app/browser switches,
@@ -45,14 +47,15 @@ writes activity rows to the daily CSV, handles midnight rollover, and starts the
 
 Every poll it also enforces blocking (police()): the full-screen block overlay over a blocked app (the blocked-content
 list always; work mode's allow list while work mode enforces it), work mode learning, the browser tamper check
-(Browser_Guard.py), and work mode's timer/inactivity tick (Work_Mode.py). Its windows live on their own Tk thread
-(Tracker_UI.py).
+(Browser_Guard.py), work mode's timer/inactivity tick (Work_Mode.py), and (v1.8) the morning YouTube time
+(YouTube.py: counted here, blocked through the extension's server, after work mode's own URL rules), and the
+morning's push to enter work mode (Work_Push.py). Its windows live on their own Tk thread (Tracker_UI.py).
 
 v1.6 accountability: at start, Run_Guard judges how the last run ended (killed outside an update window = a
 violation) and keeps this run's record + heartbeat; a crash or Ctrl+C is written to it before exiting. Every
 poll, Accountability.poll() picks up update window requests; at start, after midnight and every
-ACCOUNTABILITY_CHECK_SECONDS, Accountability.run() judges finished days and deadlines (work goals, library,
-long-term goal), shows the library / subgoal popups, and sends the friend's 9 AM report (background thread).
+ACCOUNTABILITY_CHECK_SECONDS, Accountability.run() judges finished days and deadlines (work goals, photo checks,
+long-term goal), shows the photo check / subgoal popups, and sends the friend's 9 AM report (background thread).
 Two-machine sync (Sync.py): at start, the first time sync is on, this machine's data is copied into the sync
 folder; a start or a wake-up from sleep begins the startup wait before this machine judges or sends anything.
 
@@ -67,6 +70,7 @@ WORK_MODE_BLOCK_DETAIL = ("Work mode only allows apps on your allow list. If you
 
 _work_mode = None  # the running WorkMode, for save_before_exit()
 _games = None  # the running GameGuard, for save_before_exit()
+_youtube = None  # the running YouTubeGuard, for save_before_exit()
 
 
 def save_before_exit():
@@ -77,6 +81,8 @@ def save_before_exit():
         _work_mode.checkpoint(datetime.now())
     if _games is not None:
         _games.flush()
+    if _youtube is not None:
+        _youtube.flush()
 
 
 def _end_session(daily_csv, now, app_label=""):
@@ -85,7 +91,7 @@ def _end_session(daily_csv, now, app_label=""):
 
 
 def main():
-    global _work_mode, _games
+    global _work_mode, _games, _youtube
     lock = acquire_single_instance_lock()
     if lock is None:
         print("Another tracker instance is already running; exiting.")
@@ -109,11 +115,16 @@ def main():
     ui = TrackerUI()
     ui.start()
     work = _work_mode = WorkMode(ui)
-    set_url_policy(work.url_block_reason)
+    # v1.8: outside work mode, YouTube before the freedom cutoff is limited (YouTube.py); work mode's rules come first
+    youtube = _youtube = YouTubeGuard(ui, work)
+    set_url_policy(lambda url, kind: work.url_block_reason(url, kind) or youtube.url_block_reason(url, kind))
     set_control(work)
     pomodoro = Pomodoro(ui)  # v1.7: the GUI's timer runs here, so it rings with the GUI closed (Pomodoro.py)
     work.set_listener(pomodoro.on_work_mode)
     set_pomodoro(pomodoro)
+
+    push = WorkPush(ui, work)  # v1.8: popups until this morning's first 30-minute work mode session (Work_Push.py)
+    work.set_stop_note(push.stop_note)
 
     server, port = start_server()
     print(f"Tracking started. Extension server on {SERVER_HOST}:{port}")
@@ -161,7 +172,9 @@ def main():
         guard.check(info)
         url = get_latest_url(info.process_name) if info is not None and is_browser(info.process_name) else None
         work.tick(now, (info.hwnd if info else None, url))
+        youtube.police(None if own else info, url, now)
         pomodoro.tick(now)
+        push.tick(now)
 
     def sync_session_end(end_time):
         """Push the just-finished session's duration to the Pi API. Mirrors the
@@ -204,8 +217,13 @@ def main():
                     session_start = None
                 work.on_suspend_gap(end_time, now)
                 games.on_suspend_gap(end_time, now)
+                youtube.on_suspend_gap(end_time, now)
                 guard.on_resume()
                 Sync.mark_started(now)  # Drive needs a moment to catch up after sleep, like after a start
+                accountability.on_resume(now)  # woke up for the wake-up alarm (Alarm.py)? then stay awake
+                # an accountability run right away: if the PC woke itself up for the friend's report, it has to
+                # ask Windows to stay awake within ~2 minutes (Report_Wake.py)
+                last_goal_check = time.monotonic() - ACCOUNTABILITY_CHECK_SECONDS
             last_poll_time = now
 
             # ── midnight rollover ──

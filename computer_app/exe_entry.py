@@ -36,7 +36,7 @@ def selftest(repo, out_path):
         for name in ("Config", "App_Log", "Tracker", "Storage", "Server", "Blocked_Content", "Push_Notifier",
                      "Summary_Reader", "Item_Categories", "Api_Sync", "Camera", "Work_Allow_List", "Work_Mode",
                      "Work_Goals", "Discord_Notifier", "Tracker_UI", "Browser_Guard", "Json_Files", "Violations",
-                     "Photos", "Claude_Vision", "Library", "Long_Term_Goals", "Update_Window", "Event_Log",
+                     "Photos", "Claude_Vision", "Photo_Checks", "Long_Term_Goals", "Update_Window", "Event_Log",
                      "Run_Guard", "Gui_Launcher", "Accountability", "Computer_Tracker", "app", "launcher"):
             importlib.import_module(name)
         import anthropic  # noqa: F401  (Claude_Vision imports it lazily)

@@ -25,10 +25,10 @@ function withoutHash(url) {
 // The page blocked sites get redirected to. Tracker.py treats it like a blank tab.
 const BLOCKED_PAGE = chrome.runtime.getURL("blocked.html");
 
-// Reports the URL to the tracker. The tracker answers {"blocked": true, "reason": ...} if the
-// site is in the blocked-content file, or not allowed by work mode (neither list ever lives in
-// this extension), and the tab is sent to BLOCKED_PAGE. If the tracker isn't running, nothing is
-// blocked -- errors are swallowed.
+// Reports the URL to the tracker. The tracker answers {"blocked": true, "reason": ..., "title",
+// "detail"} if the site is in the blocked-content file, not allowed by work mode, or YouTube's
+// morning time is used up (neither list ever lives in this extension), and the tab is sent to
+// BLOCKED_PAGE. If the tracker isn't running, nothing is blocked -- errors are swallowed.
 async function postUrl(url, tabId, kind) {
   let incognitoAllowed = null;
   try {
@@ -49,6 +49,8 @@ async function postUrl(url, tabId, kind) {
       if (data && data.blocked && tabId !== undefined && !url.startsWith(BLOCKED_PAGE)) {
         const params = new URLSearchParams({ reason: data.reason || "blocked" });
         if (data.reason === "work_mode") params.set("url", url); // helps build the allow list
+        if (data.title) params.set("title", data.title); // the tracker's own text (e.g. the YouTube limit)
+        if (data.detail) params.set("detail", data.detail);
         chrome.tabs.update(tabId, { url: `${BLOCKED_PAGE}?${params}` }).catch(() => {});
       }
     })

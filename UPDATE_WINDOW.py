@@ -2,7 +2,7 @@ import os
 import sys
 
 '''
-Opens, closes, or shows the update window: 2 hours in which the activity tracker may be stopped and
+Opens, closes, or shows the update window: 4 hours in which the activity tracker may be stopped and
 restarted (to deploy code changes, rebuild ActivityTracker.exe, fix bugs) without it counting against you.
 Outside one, ending the tracker goes in your friend's next report. Opening one goes in it too, so they
 should be rare. The tracker has to be running to open one, and it refuses during work mode.

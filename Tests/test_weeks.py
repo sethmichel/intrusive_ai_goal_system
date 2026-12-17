@@ -1,6 +1,6 @@
 """
-v1.7 weekly rules: calendar weeks (Sunday to Saturday) for the 5-hour day and library visits, and the free
-pass's 2-week cooldown.
+v1.7 weekly rules: calendar weeks (Sunday to Saturday) for the 5-hour day, and the free pass's 2-week cooldown.
+(v1.6-v1.7's library visits went in v1.8: photo checks, Tests/test_photo_checks.py.)
 
     python Tests/test_weeks.py
 
@@ -25,7 +25,6 @@ sys.path.insert(0, os.path.join(REPO, "monitoring_system"))
 
 from datetime import date, datetime, timedelta  # noqa: E402
 
-import Library  # noqa: E402
 import Sync  # noqa: E402
 import Violations  # noqa: E402
 import Work_Goals  # noqa: E402
@@ -67,7 +66,7 @@ for _ in range(3):
     Work_Goals.judge(datetime(2026, 12, 14, 0, 10), worked=worked)
 check("after Sat 12/12: exactly one violation for that week", keys("five-hour-week-") == ["five-hour-week-2026-12-06"],
       keys("five-hour-week-"))
-check("no v1.6 rolling-window keys", keys("long-day-") == [] and keys("library-week-") == [])
+check("no v1.6 rolling-window keys", keys("long-day-") == [])
 v = next(v for v in Violations.merged_state()["violations"] if v["key"] == "five-hour-week-2026-12-06")
 check("it goes in the 9 AM report on Sunday 12/13", v["due_at"] == "2026-12-13T09:00:00", v["due_at"])
 print("    text:", v["text"])
@@ -88,19 +87,6 @@ check("a 3h30m goal with 5h04m worked counts as the 5-hour day",
       Work_Goals._long_week_violation(date(2026, 12, 13), worked_over, date(2026, 12, 4)) is None
       and Work_Goals.long_day_week_status(date(2026, 12, 16), worked_over, date(2026, 12, 4))["long_day"]
       == date(2026, 12, 15))
-
-print("library visits: one violation per finished week")
-approved_day = date(2026, 12, 16)  # Wed of the week of 12/13; the week of 12/6 has none
-write_json(Library.LOG_PATH, {"submissions": [
-    {"id": "a", "day": approved_day.isoformat(), "submitted_at": "2026-12-16T11:00:00", "status": "approved"}]})
-for day in range(6, 21):
-    Library.judge(datetime(2026, 12, day, 0, 10))
-check("week of 12/6 without a visit: one violation; week of 12/13 with one: none",
-      keys("library-visits-week-") == ["library-visits-week-2026-12-06"], keys("library-visits-week-"))
-v = next(v for v in Violations.merged_state()["violations"] if v["key"] == "library-visits-week-2026-12-06")
-print("    text:", v["text"])
-check("visits_this_week", Library.visits_this_week(date(2026, 12, 18)) ==
-      (1, date(2026, 12, 13), date(2026, 12, 19)))
 
 print("free pass: 2-week cooldown, counted in weeks")
 Work_Goals.use_free_pass(datetime(2026, 12, 9, 10))  # Wednesday

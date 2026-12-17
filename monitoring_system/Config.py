@@ -23,6 +23,8 @@ SYNC_LOCATION_KEY = "activity_tracker_sync_file_laptop" if IS_LAPTOP else "activ
 # the first start with sync on copies this machine's existing local data into the sync folder. Only the PC's
 # data is real; the laptop's local files were test runs, so they're never put in the shared pool
 SYNC_MIGRATE_LOCAL_DATA = not IS_LAPTOP
+# the wake-up alarm (Alarm.py, v1.8) wakes this machine from sleep and puts it back: the PC only
+ALARM_WAKES_THIS_MACHINE = not IS_LAPTOP
 
 # ── server ──
 SERVER_HOST = "127.0.0.1"
@@ -53,13 +55,13 @@ DAILY_LOGS_DIR = os.path.join(DATA_DIR, "daily_activity_logs")
 SUMMARY_DIR = os.path.join(DATA_DIR, "monthly_summaries")
 # display names + categories for raw process names, applied only when the GUI reads summaries
 CATEGORIZING_ITEMS_PATH = os.path.join(DATA_DIR, "Categorizing_Items.json")
-# work mode state, session/segment logs, work goals, library days + free passes (Work_Mode.py, Work_Goals.py)
+# work mode state, session/segment logs, work goals + free passes (Work_Mode.py, Work_Goals.py)
 WORK_MODE_DIR = os.path.join(DATA_DIR, "work_mode")
 # violations waiting for the friend's 9 AM report, run records (kill detection), update windows
 # (Violations.py, Run_Guard.py, Update_Window.py)
 ACCOUNTABILITY_DIR = os.path.join(DATA_DIR, "accountability")
-# library photo submissions + a copy of every photo sent (Library.py)
-LIBRARY_DIR = os.path.join(DATA_DIR, "library")
+# photo checks with sync off, and (always, never synced) photos waiting for Claude (Photo_Checks.py, v1.8)
+PHOTO_CHECK_DIR = os.path.join(DATA_DIR, "photo_checks")
 # the one log file for the whole program (tray, tracker, GUI), at the repo root -- see App_Log.py
 LOG_PATH = (os.path.join(_DATA_OVERRIDE, "activity_tracker.log") if _DATA_OVERRIDE
             else os.path.join(REPO_DIR, "activity_tracker.log"))
@@ -68,7 +70,7 @@ YUNET_MODEL_PATH = os.path.join(BASE_DIR, "models", "face_detection_yunet_2023ma
 
 # ── secrets (outside the repo, never copied into it) ──
 # Every personal/secret file lives in one folder outside the repo, two levels up from it:
-# <repo>/../../Secrets (the repo is Documents/Work code/activity_tracker, so Documents/Secrets).
+# <repo>/../../Secrets (the repo is Documents/work_code/activity_tracker, so Documents/Secrets).
 # ACTIVITY_TRACKER_SECRETS_DIR overrides it (testing with fake files, or another machine's layout).
 # Every file in it ends in _SECRETS.
 SECRETS_DIR = (os.environ.get("ACTIVITY_TRACKER_SECRETS_DIR")
@@ -84,7 +86,7 @@ DISCORD_INFO_PATH = os.path.join(SECRETS_DIR, "activity_tracker_discord_info_SEC
 # long-term goals and their subgoals: names, dates, everything (Long_Term_Goals.py). Goals are secret like API
 # keys: code and docs only ever say goal 1 / subgoal, never what they are about
 GOALS_SECRETS_PATH = os.path.join(SECRETS_DIR, "activity_tracker_goals_SECRETS.json")
-# the Claude API key (just the key on one line), used to check library photos and subgoal proof (Claude_Vision.py)
+# the Claude API key (just the key on one line), used to check photo checks' photos and subgoal proof (Claude_Vision.py)
 CLAUDE_API_KEY_PATH = os.path.join(SECRETS_DIR, "claude_api_key_SECRETS.txt")
 # where each machine's Google Drive folders are ({"<key>": "<folder>"}, more keys may be added), see Sync.py.
 # The Secrets folder isn't synced, so each machine needs its own copy
@@ -100,6 +102,11 @@ PEER_ALIVE_FRESH_SECONDS = 600  # the PC counts as running (and so sends the 9 A
 # a machine that just started or woke up waits this long before judging or sending the report, so the other
 # machine's newest files (and its "report sent" note) have arrived through Drive first
 REPORT_STARTUP_WAIT_SECONDS = 300
+# v1.8, against the friend getting a report twice: no machine sends it before Google Drive has been running this long
+# (counted again after a wake), and after sending, this machine stays awake with a popup up for this long, so Drive
+# can bring the "report sent" note to the other machine
+DRIVE_UP_BEFORE_REPORT_SECONDS = 60
+REPORT_SYNC_SECONDS = 60
 SYNC_LATE_HOURS = 24  # the other machine's data for a day arriving later than this after the day ended = "synced late"
 MACHINE_SILENT_DAYS = 7  # the other machine not checking in for this long = a violation ("went silent")
 MACHINE_SILENT_WARN_DAYS_BEFORE = (2, 1)  # warnings (phone + popup, not the friend) this many days before that
@@ -176,7 +183,7 @@ CAMERA_RECHECK_SECONDS = 30  # ...checking again this often, then work mode ends
 # ── work goals (Work_Goals.py): every day needs a goal, and every goal has to be met ──
 WORK_GOAL_MIN_HOURS = 3
 WORK_GOAL_MAX_HOURS = 16
-WORK_GOAL_DEADLINE_HOUR = 15  # today's goal (and today's library day) has to be set before 3:00 PM
+WORK_GOAL_DEADLINE_HOUR = 15  # today's goal has to be set before 3:00 PM
 # Weekly rules use calendar weeks, Sunday through Saturday (v1.7; v1.6 used rolling 7-day windows). A week is
 # judged once its Saturday is over. Only weeks starting on or after tracking_start are judged.
 WEEK_FIRST_WEEKDAY = 6  # Python's weekday() of the first day of the week: 6 = Sunday
@@ -184,14 +191,37 @@ LONG_WORK_DAY_HOURS = 5  # every week (Sun-Sat) needs at least one day with this
 FREE_PASS_COOLDOWN_WEEKS = 2  # one free day pass; after using it, it's back on the Sunday 2 weeks after that week's Sunday
 DAY_JUDGE_DELAY_SECONDS = 300  # a finished day is judged this long after midnight (work mode's midnight save first)
 
+# ── the freedom cutoff (v1.8) ──
+# Before this hour every day: games are blocked (Games.py), YouTube is limited (YouTube.py) and you're pushed to enter
+# work mode (Work_Push.py). Change it here only.
+FREE_TIME_FROM_HOUR = 14  # 2:00 PM
+
+# ── YouTube before the freedom cutoff (YouTube.py, v1.8): not a violation -- YouTube is simply blocked ──
+# Outside work mode only (work mode has its own rules). Both machines' time together. YouTube = youtube.com and its
+# subdomains and youtu.be, except YOUTUBE_NOT_COUNTED_HOSTS and the videos/playlists on the work mode allow list.
+YOUTUBE_MORNING_MINUTES = 30  # YouTube allowed a day before FREE_TIME_FROM_HOUR; then blocked until it
+YOUTUBE_WARNING_MINUTES = 2  # a popup this long before it's used up
+YOUTUBE_NOT_COUNTED_HOSTS = ("music.youtube.com",)
+YOUTUBE_TIME_SAVE_SECONDS = 30  # YouTube time still running is written to youtube_time.csv this often
+
+# ── pushing you to enter work mode in the morning (Work_Push.py, v1.8 step j): not a violation, only popups ──
+# Counted from the day's first login (unlock or sign-in) on either machine, until one work mode session has
+# WORK_PUSH_SESSION_MINUTES counted minutes. Never after FREE_TIME_FROM_HOUR or on a free pass day.
+MORNING_FROM_HOUR = 4  # a login before 4:00 AM is still the night before
+WORK_PUSH_AFTER_MINUTES = 60  # this long after the first login the popups start...
+WORK_PUSH_EVERY_MINUTES = 10  # ...again this often...
+WORK_PUSH_STUCK_AFTER_MINUTES = 120  # ...and this long after the login a window stays in the corner of the screen
+WORK_PUSH_REPEAT_SECONDS = 10  # it's put back on top (or opened again) this often
+WORK_PUSH_SESSION_MINUTES = 30  # one session this long (pauses not counted) ends it for the day
+WORK_PUSH_SKIP_LOGIN_MINUTES = 60  # a first login this close to FREE_TIME_FROM_HOUR (or after it): not that day
+
 # ── video games (Games.py, v1.7): not violations -- games are simply blocked ──
 # A game = an app run from a Steam library (...\steamapps\common\...), or one in the games list (games_list.json in
 # the sync folder; every app put in the "Games" category on the monitoring screen is added to it, and never taken
 # out again). Only the game in front counts. Times are both machines' together.
 GAMES_CATEGORY = "Games"  # the category in Categorizing_Items.json whose apps are added to the games list
-GAMES_ALLOWED_FROM_HOUR = 14  # every game is blocked from midnight until 2:00 PM, every day
-GAME_DAILY_LIMIT_HOURS = 2  # then blocked until midnight (and then the 2 PM rule)
-GAME_DAILY_WARN_HOURS = 1.5  # a popup at this much game time today...
+GAME_DAILY_LIMIT_HOURS = 2.5  # then blocked until midnight (and then the 2 PM rule)
+GAME_DAILY_WARN_HOURS = 2  # a popup at this much game time today...
 GAME_DAILY_WARN_EVERY_MINUTES = 10  # ...and again this often until the limit
 GAME_WEEKLY_LIMIT_HOURS = 20  # per week (Sun-Sat); then blocked until the week is over
 GAME_WEEKLY_WARN_HOURS = 15
@@ -211,22 +241,47 @@ NOT_GAMES = frozenset({
 POMODORO_PRESET_MINUTES = (50, 40, 30, 20)  # the Pomodoro screen's buttons (plus "custom")
 POMODORO_MAX_SECONDS = 12 * 3600
 
-# ── library visits (Library.py) ──
-LIBRARY_VISITS_PER_WEEK = 1  # approved library photos needed every week (Sun-Sat)
-# v1.7 treadmill (Treadmill.py), a trial: one photo of the treadmill's display a week (Sun-Sat) showing at least
-# this many minutes. Never a violation; switched on/off on its GUI screen (Settings.py, synced).
-TREADMILL_MIN_MINUTES = 15
-TREADMILL_DIR = os.path.join(DATA_DIR, "treadmill")
-LIBRARY_REQUEST_HOUR, LIBRARY_REQUEST_MINUTE = 9, 30  # on a library day the photo is asked for at 9:30 AM...
-LIBRARY_SUBMIT_HOURS = 4  # ...(or when the day is made a library day, if later) and is due this many hours after
-LIBRARY_REMINDER_MINUTES = 60  # a second reminder this long before it's due
+# ── photo checks (Photo_Checks.py, v1.8): things proven on a schedule with a photo Claude checks ──
+# Each check has its own name, schedule and prompt (all made on the GUI's Misc > Photo Checks screen, stored in the
+# sync folder). A period that ends without enough approved photos is a violation (except in beta).
+PHOTO_CHECK_BETA_DAYS = 14  # a check made "in beta" stays in beta this long: missing it isn't reported, edits are free
+PHOTO_CHECK_FREE_EDIT_HOURS = 24  # this long after a check is made, anything about it can be changed for free, beta or not
+PHOTO_CHECK_DELETE_AFTER_MONTHS = 1  # a check out of beta can only be deleted this long after it was made
+PHOTO_CHECK_MIN_CONFIDENCE = 65  # Claude has to pass a photo AND be at least this sure (0-100)
+PHOTO_CHECK_PROMPT_MIN_CHARS = 350  # a check's prompt for Claude: at least this long...
+PHOTO_CHECK_PROMPT_MAX_CHARS = 2000  # ...and at most this long
+PHOTO_CHECK_NAME_MAX_CHARS = 60
+# how far apart periods can be: every 1-14 days, 1-8 weeks (Sun-Sat), 1-2 months (1st to last day)
+PHOTO_CHECK_MAX_EVERY = {"day": 14, "week": 8, "month": 2}
+PHOTO_CHECK_MONTH_MAX_TIMES = 28  # photos per month, at most (on different days); more = "every day"
+# reminder popups (and phone pushes) this many hours before a check's next photo is due (v1.8 step c: 2 hours before, and a day before
+# when the photo can be taken on more than one day; a mark longer than the time there is to take it is skipped)
+PHOTO_CHECK_REMINDER_HOURS = (24, 2)
+PHOTO_CHECK_FUTURE_SLACK_MINUTES = 10  # a photo "taken" this far in the future (phone vs PC clock) still counts
+
+# ── wake-up alarm (Alarm.py, v1.8 step h): one "every day" photo check linked to a daily alarm time ──
+# The bot asks YOU (never the friend) on Discord for tomorrow's alarm; the linked check's photo has to be DMed to the
+# bot between the alarm and ALARM_PROOF_MINUTES after it. The tracker doesn't ring: your phone does that.
+ALARM_PROOF_MINUTES = 10  # time to send the photo after the alarm; later = a violation
+ALARM_PROCESS_MINUTES = 2  # the PC stays awake this much longer, for the bot to finish
+ALARM_WAKE_MINUTES_BEFORE = 3  # the PC wakes itself this long before the alarm
+ALARM_EARLIEST_HOUR = 4  # alarms are 4:00 AM or later (an alarm at 12:05 AM could be "proven" before going to bed)...
+ALARM_LATEST_HOUR = 10  # ...and before 10:00 AM
+ALARM_ASK_HOUR = 19  # at 7 PM the bot reminds you of tomorrow's alarm, or asks you to set it (waking the PC if asleep)...
+ALARM_ASK_EVERY_MINUTES = 30  # ...asking again this often until it's set, or midnight (then the last alarm time stays)
+ALARM_ASK_STAY_AWAKE_MINUTES = 10  # how long the PC stays awake at ALARM_ASK_HOUR
+ALARM_LAST_CHECK = (23, 50)  # not set yet: the PC wakes again at 11:50 PM to say the last one stays...
+ALARM_LAST_CHECK_STAY_AWAKE_MINUTES = 5  # ...for this long
+ALARM_IDLE_POLL_SECONDS = 600  # outside those times your DMs are read this often
+ALARM_OPT_OUT_AFTER_MONTHS = 1  # it can be turned off this long after it was turned on (and that's a violation)
+ALARM_JUDGE_ANYWAY_HOURS = 24  # a morning is judged even if Discord couldn't be read for this long after it
 
 # ── long-term goals (Long_Term_Goals.py) ──
 SUBGOAL_MAX_DAYS = 4  # a subgoal's due date is at most this many days after the day it's set
 NEXT_SUBGOAL_HOURS = 24  # after a subgoal is done, the next one has to be set within this long
 SUBGOAL_REMINDER_SECONDS = 3 * 3600  # while no subgoal is set, the tracker reminds you this often
 
-# ── Claude (Claude_Vision.py): checks library photos and subgoal proof images ──
+# ── Claude (Claude_Vision.py): checks photo checks' photos and prompts, and subgoal proof images ──
 CLAUDE_MODEL = "claude-sonnet-5-5"
 VISION_RETRY_SECONDS = 1800  # a photo that couldn't be checked (API down, offline) is retried this often
 # one photo check gives up after this long in all (its retries included), then it's "pending" and retried later.
@@ -242,12 +297,20 @@ NETWORK_TIMEOUT_SECONDS = 20  # a Pushover / Discord request gives up after this
 # DIGEST_HOUR (or the first moment after it that the tracker runs), with every violation due by then.
 DIGEST_HOUR = 9
 DIGEST_RETRY_SECONDS = 1800  # a report that didn't go through (offline) is retried this often
+# v1.8: this long before the report, you're warned if the friend's Discord id (or the bot token) is missing
+REPORT_PROBLEM_WARNING_MINUTES_BEFORE = 10
 # v1.7: Claude's joke/poem added after the report, only with your OK (AI_Addition.py). This long before the report
 # the bot DMs YOU (user_snowflake_id) Claude's text; reply "yes" before the report goes out to add it.
 AI_ADDITION_ENABLED = True
 AI_ADDITION_MODEL = "claude-haiku-5-5"
 AI_ADDITION_ASK_MINUTES_BEFORE = 10
 ACCOUNTABILITY_CHECK_SECONDS = 60  # deadlines, finished days and the 9 AM report are checked this often
+# v1.8: the PC wakes itself from sleep for the report and stays awake until it's out (Report_Wake.py). The wake is
+# a scheduled task from `computer_app/install_startup.ps1 -WakeForReport` (its -WakeTime defaults to 8:47, this
+# many minutes before DIGEST_HOUR: keep the two in step). After the wake the startup wait
+# (REPORT_STARTUP_WAIT_SECONDS) still runs first, so it's judging by 8:52.
+REPORT_WAKE_MINUTES_BEFORE = 13
+REPORT_STAY_AWAKE_MAX_MINUTES = 30  # stops holding the PC awake this long after DIGEST_HOUR even if sending keeps failing
 
 # ── kill detection (Run_Guard.py, Event_Log.py) ──
 # The tracker stopping outside an update window is a violation, unless it crashed or the PC went down with it
@@ -258,6 +321,6 @@ BOOT_EVENT_MARGIN_SECONDS = 180  # events this close before a boot belong to the
 STARTUP_GRACE_SECONDS = 600  # after the PC went down: signed in this long without the tracker running = a violation
 
 # ── update window (Update_Window.py): `python UPDATE_WINDOW.py start` ──
-UPDATE_WINDOW_HOURS = 2  # quitting / restarting the tracker is allowed for this long (code updates, bug fixes)
+UPDATE_WINDOW_HOURS = 4  # quitting / restarting the tracker is allowed for this long (code updates, bug fixes)
 UPDATE_WINDOW_HISTORY_IN_REPORT = 3  # the friend's report lists this many earlier windows
 UPDATE_WINDOW_TELLS_FRIEND = True  # opening one is put in the friend's next report

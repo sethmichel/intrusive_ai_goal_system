@@ -5,7 +5,7 @@ from datetime import date, datetime, time as dtime, timedelta
 import Discord_Notifier
 import Sync
 from App_Log import log
-from Config import ACCOUNTABILITY_DIR, DIGEST_HOUR, DIGEST_RETRY_SECONDS
+from Config import ACCOUNTABILITY_DIR, DIGEST_HOUR, DIGEST_RETRY_SECONDS, REPORT_SYNC_SECONDS
 from Json_Files import locked, read_json, write_json
 from Push_Notifier import notify_long, send_long_push
 
@@ -13,9 +13,9 @@ from Push_Notifier import notify_long, send_long_push
 violations and the friend's daily report.
 
 A violation is anything the friend gets told about: a missed or unset work goal, no 5-hour work day in a
-week, a missed library photo or too few library visits, an overdue subgoal or no next subgoal set in time,
-the tracker being shut off outside an update window, and opening an update window. The modules that judge
-those (Work_Goals, Library, Long_Term_Goals, Run_Guard, Update_Window) call record().
+week, a missed photo check period or a costly change to a check (v1.8), an overdue subgoal or no next subgoal
+set in time, the tracker being shut off outside an update window, and opening an update window. The modules
+that judge those (Work_Goals, Photo_Checks, Long_Term_Goals, Run_Guard, Update_Window) call record().
 
 When a violation is recorded:
   - it's pushed to your phone right away (Pushover), with the same line the friend will see
@@ -30,14 +30,16 @@ or the first moment after that the tracker runs (PC off or tracker down at 9 AM)
 report that would go out less than an hour before the next 9 AM waits for it instead). A report that
 fails to send (offline, Discord down) is retried every DIGEST_RETRY_SECONDS; the failure is pushed to your
 phone at most once a day. A sent report is pushed to your phone too, word for word, so a message never goes
-to your friend without you seeing it. (A push failing never stops the Discord message.)
+to your friend without you seeing it. (A push failing never stops the Discord message.) Since v1.8 the bot also
+DMs you (user_snowflake_id) the exact same messages right after your friend gets them, each under a line saying it's
+a copy (REPORT_COPY_LABEL): the report, and Claude's joke/poem if it went out. One try; whether it went is kept in the report record (copy_to_user_sent).
 
-Free pass: a work goal or library-day violation for a day you used your free pass on is dropped
-("excused") instead of being sent; the pass can only be used on the day itself, so by the report it's final.
+Free pass: a work goal violation for a day you used your free pass on is dropped ("excused") instead of being
+sent; the pass can only be used on the day itself, so by the report it's final. It never excuses photo checks.
 
-The last check before sending: every work goal and library violation in the report is checked again against
-the newest data (Work_Goals.recheck, Library.recheck). If it doesn't hold anymore (the other machine's work
-time or library photo arrived late), it's taken out ("withdrawn", for good) and the phone gets a note; your
+The last check before sending: every work goal and photo check period violation in the report is checked again
+against the newest data (Work_Goals.recheck, Photo_Checks.recheck). If it doesn't hold anymore (the other
+machine's work time or approved photo arrived late), it's taken out ("withdrawn", for good) and the phone gets a note; your
 friend never sees it. Nothing waits for that: it's only a recheck of what's already there.
 
 Days are judged from `tracking_start` on: the first full day after v1.6 first ran (install day may already
@@ -52,15 +54,18 @@ File, in this machine's sync folder (Sync.py), or data/accountability/ when sync
 Two machines: each records into its own file; everything reads the merged pool (merged_state): violations by
 key (a key recorded anywhere isn't recorded again; sent anywhere = sent), reports by slot (sent anywhere =
 sent), the earliest tracking_start. A machine that changes a violation found in the other machine's file (sent,
-excused, withdrawn) writes its own copy of it. Only one machine sends the report (Sync.can_judge, checked by
-Accountability.py).
+excused, withdrawn) writes its own copy of it. Only one machine sends the report (Sync.can_judge, and Sync.drive_ready:
+Google Drive has to be running; both checked by Accountability.py). The other one knows it went out once Drive has
+brought it this file, so for REPORT_SYNC_SECONDS after sending (syncing_report) a popup asks you to leave the computer
+on and Report_Wake.py keeps it awake.
 '''
 
 LOCAL_PATH = os.path.join(ACCOUNTABILITY_DIR, "violations.json")
 PATH = Sync.own_path(Sync.VIOLATIONS, LOCAL_PATH)
 
 WORK = "work"
-LIBRARY = "library"
+LIBRARY = "library"  # v1.6-v1.7 library visits (replaced by photo checks in v1.8); kept so old violations show
+PHOTO_CHECK = "photo_check"  # v1.8 (Photo_Checks.py): a missed period, or changing / deleting / re-adding a check
 GOAL = "goal"
 APP_CLOSED = "app"
 UPDATE_WINDOW = "update"
@@ -70,6 +75,8 @@ WENT_SILENT = "went_silent"  # the other machine hasn't checked in for a week (S
 # report order; each section's intro is your own words from the Discord info file, or the default
 SECTIONS = (
     (WORK, "failed_workgoal_message", "Work goals:"),
+    (PHOTO_CHECK, "photo_check_message", "Photo checks (things I have to prove with a photo an AI checks; "
+                                         "each one only goes by its number here):"),
     (LIBRARY, "library_message", "Library visits:"),
     (GOAL, "failed_subgoal_message", "Long-term goal:"),
     (APP_CLOSED, "app_exited_out_message", "The activity tracker was shut off:"),
@@ -90,11 +97,16 @@ STATUS_RANK = {SENT: 4, WITHDRAWN: 3, EXCUSED: 2, WAITING: 1}  # one key on two 
 # the report's last line: it arrives the morning after, so most of what's in it is about yesterday
 REPORT_TIMING_NOTE = ("(Violations pool together and are all sent at once at 9 AM the next morning, so most "
                       "of these are about yesterday.)")
+# the line above your own copy of what the friend got, so the two can't be mixed up (the friend never sees these)
+REPORT_COPY_LABEL = "Exact copy of the report sent:"
+ADDITION_COPY_LABEL = "Exact copy of Claude's joke/poem sent after it:"
 HOLD_BEFORE_NEXT_SECONDS = 3600  # a late report this close to the next 9 AM waits for it
 MAX_KEPT = 1000  # oldest violations are forgotten past this (days older than ~2 months are never re-judged)
 
 _listener = None  # fn(text) the tracker sets to show a popup on the PC when a violation is recorded
 _send_lock = threading.Lock()
+_sent_here_at = None  # when this machine last sent a report (this run)
+SENDING, SENT_OUT, NOT_SENT = "sending", "sent out", "not sent"  # send_due_report's on_progress
 
 
 def _iso(dt):
@@ -260,7 +272,7 @@ def last_report():
 
 
 def build_report(violations, now):
-    lines = [f"Daily report from my activity tracker, {now:%A, %B} {now.day}:"]
+    lines = [f"Report from Seth's malware, {now:%A, %B} {now.day}:"]
     for section, key, default in SECTIONS:
         items = [v for v in violations if v.get("section") == section]
         if not items:
@@ -273,13 +285,16 @@ def build_report(violations, now):
 
 def preview_report(now):
     """The report as it would go out at the next DIGEST_HOUR:00 (every waiting violation due by then, minus free-pass
-    days; no rechecks), or None if there's nothing in it. For Claude's addition (AI_Addition.py)."""
+    days; no rechecks, but photo check texts are rewritten as they'd be sent now), or None if there's nothing in it.
+    For Claude's addition (AI_Addition.py)."""
     from Work_Goals import free_pass_days  # here: Work_Goals imports this module
     report_at = report_time_after(now)
     passes = {d.isoformat() for d in free_pass_days()}
     due = [v for v in merged_state().get("violations", [])
            if v.get("status") == WAITING and (_parse(v.get("due_at")) or now) <= report_at
            and not (v.get("excusable_by_pass") and v.get("day") in passes)]
+    # photo check texts as they'd go out now: whether a check's name is shown can change after it was recorded
+    due = [dict(v, text=_recheck(v, now) or v.get("text")) if v.get("section") == PHOTO_CHECK else v for v in due]
     return build_report(due, report_at) if due else None
 
 
@@ -288,17 +303,33 @@ def report_sent(slot):
     return bool((merged_state().get("reports", {}).get(slot) or {}).get("sent_at"))
 
 
-def send_due_report(now=None, send=None, push=None):
+def syncing_report(now):
+    """Whether this machine sent a report so recently that Google Drive may still be syncing that (sync on)."""
+    return (Sync.enabled() and _sent_here_at is not None
+            and now < _sent_here_at + timedelta(seconds=REPORT_SYNC_SECONDS))
+
+
+def _send_copy_to_user(text):
+    ok, why, _, _ = Discord_Notifier.send_to_user(text)
+    return ok, why
+
+
+def send_due_report(now=None, send=None, push=None, send_copy=None, on_progress=None):
     """Send the friend's report if one is due (see the top of this file). Safe to call any time; the tracker
     calls it every ACCOUNTABILITY_CHECK_SECONDS. Returns True if a report went out. `send`/`push` replace
-    Discord_Notifier.send_message / Push_Notifier.send_long_push (tests)."""
+    Discord_Notifier.send_message / Push_Notifier.send_long_push (tests). v1.8: once the friend has it, the same
+    messages (the report, and Claude's addition if it went out), labeled as copies, go to the user on Discord: `send_copy`
+    replaces that (a test that replaces `send` and not `send_copy` sends no copy). on_progress(SENDING) is called right
+    before a report is sent, on_progress(SENT_OUT or NOT_SENT) once the result is saved; not at all if none is due."""
     now = now or datetime.now()
+    if send_copy is None:
+        send_copy = _send_copy_to_user if send is None else (lambda text: (False, "no copy in tests"))
     send = send or Discord_Notifier.send_message
     push = push or send_long_push
     if not _send_lock.acquire(blocking=False):
         return False  # another send is in progress
     try:
-        return _send_due_report(now, send, push)
+        return _send_due_report(now, send, push, send_copy, on_progress or (lambda stage: None))
     finally:
         _send_lock.release()
 
@@ -308,8 +339,8 @@ def _recheck(violation, now):
     try:
         if violation.get("section") == WORK:
             from Work_Goals import recheck  # here: Work_Goals imports this module
-        elif violation.get("section") == LIBRARY:
-            from Library import recheck
+        elif violation.get("section") == PHOTO_CHECK:
+            from Photo_Checks import recheck  # here: Photo_Checks imports this module
         else:
             return violation.get("text")
         return recheck(violation, now)
@@ -318,7 +349,8 @@ def _recheck(violation, now):
         return violation.get("text")
 
 
-def _send_due_report(now, send, push):
+def _send_due_report(now, send, push, send_copy, on_progress):
+    global _sent_here_at
     from Work_Goals import free_pass_days  # here, not at the top: Work_Goals imports this module
     slot = slot_for(now).isoformat()
     withdrawn = []
@@ -371,6 +403,7 @@ def _send_due_report(now, send, push):
     if not due:
         return False
 
+    on_progress(SENDING)
     ok, why = send(text)  # outside the lock: the network can take a while
     addition, addition_record = None, None
     if ok:
@@ -382,6 +415,21 @@ def _send_due_report(now, send, push):
                 addition_record["sent"] = added
         except Exception as e:  # Claude's addition must never cost the report
             log(f"WARNING: Claude's addition failed: {type(e).__name__}: {e}")
+    copy_sent = None
+    if ok:
+        # the same messages to the user, word for word under a "copy" label (one try: the friend's report never waits on this)
+        try:
+            copies = [f"{REPORT_COPY_LABEL}\n\n{text}"]
+            if addition and addition_record.get("sent"):
+                copies.append(f"{ADDITION_COPY_LABEL}\n\n{addition}")
+            results = [send_copy(message) for message in copies]
+            copy_sent = all(r[0] for r in results)
+            if not copy_sent:
+                log(f"WARNING: the copy of the friend's report to you wasn't sent: "
+                    f"{next(r[1] for r in results if not r[0])}")
+        except Exception as e:
+            copy_sent = False
+            log(f"WARNING: the copy of the friend's report to you failed: {type(e).__name__}: {e}")
 
     with locked(PATH):
         state = load_state()
@@ -389,6 +437,8 @@ def _send_due_report(now, send, push):
         report["why"] = why
         if addition_record:
             report["ai_addition"] = addition_record  # Claude's text + your yes / no / no reply
+        if copy_sent is not None:
+            report["copy_to_user_sent"] = copy_sent
         push_failure = False
         if ok:
             report["sent_at"] = _iso(datetime.now())
@@ -398,6 +448,9 @@ def _send_due_report(now, send, push):
             state["failure_pushed_on"] = now.date().isoformat()
             push_failure = True
         write_json(PATH, state)
+    if ok:
+        _sent_here_at = datetime.now()
+    on_progress(SENT_OUT if ok else NOT_SENT)
 
     if ok:
         log(f"friend report sent ({len(keys)} violation{'s' if len(keys) != 1 else ''})")

@@ -13,7 +13,7 @@ from Config import (
 from Json_Files import locked, read_json, write_json
 
 '''
-update window: UPDATE_WINDOW_HOURS (2h) in which the tracker may be closed and restarted freely -- for
+update window: UPDATE_WINDOW_HOURS (4h) in which the tracker may be closed and restarted freely -- for
 deploying code changes and fixing bugs. Outside one, the tracker stopping is a violation (Run_Guard.py).
 
 Opened from a terminal, never from the GUI:   python UPDATE_WINDOW.py start   (repo root)

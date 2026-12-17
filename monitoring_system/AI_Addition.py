@@ -2,6 +2,7 @@ import os
 import threading
 from datetime import datetime, time as dtime, timedelta
 
+import Alarm_Times
 import Discord_Notifier
 from App_Log import log
 from Config import (ACCOUNTABILITY_DIR, AI_ADDITION_ASK_MINUTES_BEFORE, AI_ADDITION_ENABLED, AI_ADDITION_MODEL,
@@ -20,6 +21,9 @@ Claude Haiku (Config.AI_ADDITION_MODEL), sent right after the report, and ONLY i
   3. When the report is sent (Violations.send_due_report), it calls take_approved(slot): Claude's text if your last
      reply was yes, else None (no, nothing, or something else). Then this machine stops reading replies; a later
      reply is ignored. The report itself never waits for any of this.
+  If the report can't go to the friend or the bot can't ask you (an id or the token is missing from the Discord
+  info file), Claude isn't asked to write anything; the log says why. It's checked again every time until 9, so
+  filling the id in before then still gets you the question.
   Only the machine that judges (Sync.can_judge) asks; if the other machine ends up sending the report, it goes
   without the addition. No violations, no request. If the report changed after asking (a new violation), the
   addition just doesn't mention it.
@@ -44,11 +48,13 @@ for keyboard and mouse activity and, when that stops, checks the webcam to see i
 away doesn't count.
 - Every day they must set a work goal of at least 3 hours of work mode time and then meet it. Every week (Sunday \
 to Saturday) needs at least one 5-hour work day.
-- Every week they must work from a public library at least once, proven by a photo of the library that an AI checks.
+- They have "photo checks": things they must prove on a schedule (every day, week or month) with a photo that an AI checks. The report only gives each check a number; don't guess what they are.
+- One photo check can be their wake-up alarm: within 10 minutes of the alarm they must send a photo proving they're up and out of bed.
 - They have a long-term personal goal broken into subgoals with deadlines, each proven with an image an AI checks. \
 The report never says what the goal is; don't guess at it.
+- They jokingly call the program their "malware". It isn't: they wrote it, for themselves.
 - The program is built to be hard to quit: closing it is reported, and the only allowed way to stop it is a \
-2-hour "update window" for fixing the program, which is reported too.
+4-hour "update window" for fixing the program, which is reported too.
 - Each morning at 9 AM, the friend gets a Discord message listing every rule broken since the last one.
 
 Write ONE of these, your choice:
@@ -60,6 +66,7 @@ anything not in the report, and not a lecture. No paragraphs, no title, no hasht
 marks around it. Reply with only the joke or poem."""
 
 _lock = threading.Lock()
+_skip_logged = None  # (slot, why) last logged for not asking Claude, so it isn't logged every minute
 
 
 def _iso(dt):
@@ -116,10 +123,18 @@ def _decide(text):
     return None
 
 
+def _cant_ask():
+    """Why there's no point in writing anything (the report or the question to you can't be sent), or ""."""
+    return (Discord_Notifier.friend_problem()
+            or ("" if Discord_Notifier.load_user_id() else
+                f"your own Discord id ({Discord_Notifier.USER_KEY}) is missing from the Discord info file"))
+
+
 def tick(now, preview, report_sent):
     """Called by the judging machine every accountability check. `preview()` returns the report that would go out
     at the next DIGEST_HOUR (None if there's nothing to report); `report_sent(slot)` whether that slot's report
     went out already. Asks once per slot in the window before DIGEST_HOUR, then reads your replies."""
+    global _skip_logged
     if not AI_ADDITION_ENABLED:
         return
     report_at = datetime.combine(now.date(), dtime(DIGEST_HOUR))
@@ -131,6 +146,12 @@ def tick(now, preview, report_sent):
             if not report_at - timedelta(minutes=AI_ADDITION_ASK_MINUTES_BEFORE) <= now < report_at:
                 return
             if report_sent(slot):
+                return
+            why = _cant_ask()
+            if why:  # nothing is saved: the next check tries again
+                if _skip_logged != (slot, why):
+                    _skip_logged = (slot, why)
+                    log(f"Claude's addition to the report: not asking Claude to write one: {why}")
                 return
             _ask(state, slot, now, preview())
             return
@@ -167,11 +188,14 @@ def _ask(state, slot, now, report_text):
         log("Claude's addition to the report: asked you on Discord")
     else:
         entry.update(closed=True, why=why)
+        log(f"Claude's addition to the report: written, but you couldn't be asked, so it isn't added: {why}")
     _save(state)
 
 
 def _read_replies(state, entry):
     replies = Discord_Notifier.user_replies(entry["channel_id"], entry.get("last_seen_id") or entry["message_id"])
+    # an alarm time is for the wake-up alarm (Alarm.py), which answers it itself
+    replies = [(message_id, text) for message_id, text in replies or [] if not Alarm_Times.looks_like_time(text)]
     if not replies:
         return
     for message_id, text in replies:

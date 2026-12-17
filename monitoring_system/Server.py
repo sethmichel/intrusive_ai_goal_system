@@ -16,12 +16,14 @@ the tracker's localhost HTTP server (127.0.0.1 only). Two clients:
 
 1. The browser extension: POST / with {url, browser, kind, incognito_allowed}. kind is "nav" (tab switch,
    navigation, window focus) or "heartbeat" (every 30s, so a silent extension can be noticed -- see
-   Browser_Guard.py). Each POST is answered with {"blocked": bool, "reason": "blocked" | "work_mode" | ""}:
-   "blocked" if the website is in the blocked-content file, "work_mode" if work mode doesn't allow the URL
-   (the policy set with set_url_policy). The extension then sends the tab to its own blocked page, so neither
-   list ever ships inside the extension. Reports are kept per browser (get_latest_url(), last_report_age()),
-   and a blocked hit is remembered until the tracker loop collects it with pop_blocked_hit() -- the redirect
-   usually happens before the next poll, so otherwise the phone notification would never fire.
+   Browser_Guard.py). Each POST is answered with {"blocked": bool, "reason": "blocked" | "work_mode" | "youtube"
+   | "", "title": "", "detail": ""}: "blocked" if the website is in the blocked-content file, else what the policy
+   set with set_url_policy says: "work_mode" if work mode doesn't allow the URL, "youtube" (v1.8) once the morning
+   YouTube time is used up (YouTube.py). A policy can also give the blocked page's title and detail text. The
+   extension then sends the tab to its own blocked page, so neither list ever ships inside the extension. Reports
+   are kept per browser (get_latest_url(), last_report_age()), and a blocked hit is remembered until the tracker
+   loop collects it with pop_blocked_hit() -- the redirect usually happens before the next poll, so otherwise the
+   phone notification would never fire.
 
 2. The GUI (gui/app.py), for work mode: GET /work_mode/status, POST /work_mode/start, POST /work_mode/stop
    (stop only opens the friction window); and the pomodoro timer (Pomodoro.py, v1.7): POST
@@ -38,7 +40,7 @@ _reports = {}  # browser process name -> {"url", "time" (monotonic), "incognito_
 _blocked_hit = None  # website of the last blocked POST, until pop_blocked_hit() takes it
 _lock = threading.Lock()
 
-_url_policy = None  # fn(url, kind) -> "work_mode" | None, set by the tracker (Work_Mode.url_block_reason)
+_url_policy = None  # fn(url, kind) -> reason | (reason, title, detail) | None, set by the tracker
 _control = None  # the WorkMode object behind /work_mode/*
 _pomodoro = None  # the Pomodoro object behind /pomodoro/*
 
@@ -80,14 +82,19 @@ def _is_blocked_site(website):
 
 
 def _block_reason(url, kind):
+    """(reason, title, detail) if the URL is blocked, else None. Empty title/detail: the blocked page's own text."""
     website = extract_website(url)
     if _is_blocked_site(website):
-        return "blocked"  # the blocked list always wins over the work mode allow list
+        return "blocked", "", ""  # the blocked list always wins over the work mode allow list
     if _url_policy is not None:
         try:
-            return _url_policy(url, kind)
+            answer = _url_policy(url, kind)
         except Exception:
             log(f"URL policy failed:\n{traceback.format_exc()}")
+            return None
+        if isinstance(answer, str):
+            return answer, "", ""
+        return tuple(answer) if answer else None
     return None
 
 
@@ -141,11 +148,12 @@ class _Handler(BaseHTTPRequestHandler):
                         report["url"] = url
                     if isinstance(incognito_allowed, bool):
                         report["incognito_allowed"] = incognito_allowed
-                    if reason == "blocked":
+                    if reason and reason[0] == "blocked":
                         _blocked_hit = extract_website(url)
         except (json.JSONDecodeError, AttributeError, UnicodeDecodeError, TypeError):
             pass
-        self._send_json(200, {"blocked": reason is not None, "reason": reason or ""})
+        reason, title, detail = reason or ("", "", "")
+        self._send_json(200, {"blocked": bool(reason), "reason": reason, "title": title, "detail": detail})
 
     def _control_request(self, path):
         if self.headers.get(CONTROL_HEADER) != CONTROL_HEADER_VALUE or _control is None:
