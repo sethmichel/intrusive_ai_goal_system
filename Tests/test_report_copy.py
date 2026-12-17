@@ -8,6 +8,7 @@ Claude isn't asked to write anything.
 
 Scratch data/ and secrets folders, sync off; Discord, Pushover and Claude are all faked.
 """
+import json
 import os
 import shutil
 import sys
@@ -59,7 +60,7 @@ friend, send = fake()
 mine, copy = fake()
 ok = Violations.send_due_report(datetime(2026, 12, 7, 9, 1), send=send, push=push, send_copy=copy)
 check("the report went to the friend", ok and len(friend) == 1, friend)
-check("the report has its new title", friend[0].startswith("Report from Seth's malware, Monday, December 7:"), friend)
+check("the report has its new title", friend[0].startswith("Report from the malware, Monday, December 7:"), friend)
 check("the same text went to the user, labeled as a copy",
       mine == [f"{Violations.REPORT_COPY_LABEL}\n\n{friend[0]}"], (mine, friend))
 check("the friend's has no label", Violations.REPORT_COPY_LABEL not in friend[0], friend)
@@ -143,7 +144,7 @@ Discord_Notifier._request = fake_request
 
 def info(**values):
     with open(DISCORD_INFO_PATH, "w", encoding="utf-8") as f:
-        f.write("\n".join(f"{k}={v}" for k, v in values.items()))
+        json.dump(values, f)
 
 
 check("no file: says so", "missing" in Discord_Notifier.friend_problem())
@@ -159,10 +160,19 @@ pieces = [p for path, p in requests[-2:]]
 check("a long message to the user: every piece mentions them and fits Discord's limit",
       all(p["content"].startswith("<@222> ") and len(p["content"]) <= Discord_Notifier.MAX_MESSAGE_LENGTH
           for p in pieces) and sum(p["content"].count("x") for p in pieces) == 2500, [len(p["content"]) for p in pieces])
-Discord_Notifier.reply_in_channel("999", "An answer", reply_to="5")
+posted = Discord_Notifier.post_to_user("999", "An answer", reply_to="5")
 sent = requests[-1][1]
+check("an answer gives back its message's id (so a Reply to it can be told apart)", posted == ["999"], posted)
 check("an answer to the user mentions them too",
       sent["content"] == "<@222> An answer" and sent["message_reference"]["message_id"] == "5", sent)
+before = len(requests)
+posted = Discord_Notifier.post_to_user("999", "y" * 2500, reply_to="5")
+pieces = [p for path, p in requests[before:]]
+check("a long answer is split, not cut: every piece mentions you, fits, and only the first is the Discord reply",
+      len(posted) == 2 and len(pieces) == 2 and sum(p["content"].count("y") for p in pieces) == 2500
+      and all(p["content"].startswith("<@222> ") and len(p["content"]) <= Discord_Notifier.MAX_MESSAGE_LENGTH
+              for p in pieces)
+      and "message_reference" in pieces[0] and "message_reference" not in pieces[1], [len(p["content"]) for p in pieces])
 before = len(requests)
 info(bot_token="x", user_snowflake_id="222", friend_snowflake_id="111")
 Discord_Notifier.send_message("Example report")
@@ -187,7 +197,7 @@ check("no user id: Claude isn't asked", written == [])
 info(bot_token="x", user_snowflake_id="222", friend_snowflake_id="111")
 tick(at.replace(minute=55))
 check("the ids filled in before 9: asked after all",
-      len(written) == 1 and AI_Addition._load()["2026-12-13"]["channel_id"] == "999")
+      len(written) == 1 and AI_Addition._load()["2026-12-13"]["message_id"] == "999")
 
 
 class FakeUi:

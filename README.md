@@ -59,6 +59,8 @@ Secret files (API keys, goals, block list, allow list) live in a folder outside 
 
 - You'll need to set up a few scheduled tasks in windows as the code describes
 
+- Common bug: The code that wakes the pc up and puts it back to sleep needs to be handled carefully. There's an issue where in the first 30 - 60 seconds of waking, windows detect something else and think a human is at the computer which will cause it to stay awake for the pc's normal sleep time (this is x hours for most people). this can a usb connection sending a signal or anything really. We have to ignore input for a little while to avoid this.
+
 
 # Documentation
 
@@ -77,13 +79,17 @@ Secret files (API keys, goals, block list, allow list) live in a folder outside 
 - if there's no violation to send, the friend doesn't get a message at all.
 
 ## setup
-- discord bot
+- discord
     - you need to setup a discord bot that can dm you and a friend. so get your user id's and set the custom messages for the violations
+    - you need to set your discord notification settings such that actually get pinged by messages. the bot will @ you
+
 - files you need to make
     - an allow list for work mode
     - a block list that's always blocked even outside work mode
     - discord file containing the discord info
+
 - download google drive desktop and make a mirrored folder that all your computers can see. the system will create and update files in that folder and that's how multiple machines talk to each other. if you don't do this you're limited to 1 machine and a bunch of the file paths will break.
+
 - provide an ai api key
 
 ## The free pass
@@ -178,7 +184,31 @@ Secret files (API keys, goals, block list, allow list) live in a folder outside 
 - a duplicate report gets dm'ed to you just so you can see it
 - when a violation happens, you get a push notification saying what the violation is
 - comptuers don't send the report unless google drive has been running for at least 1 minute (so it syncs)
+- list of violations (as of December 17th, 2026)
+    - Failing the wake up alarm task (not a violation during the first 2 days of setting the alarm, this is so you have time to set your discord notification settings)
+    - Turning the alarm off
+    - Failing a photo check task
+    - changing a photo checks schedule
+    - Changing a photo checks prompt
+    - changing a photo checks due time
+    - deleting a photo check
+    - making a photo check again with the same name as a deleted one
+    - Failing a subgoal
+    - Not setting a new subgoal on completion of a subgoal within 1 day
+    - Force closing the app
+    - Starting an update window
+    - Not setting a work goal for that day
+    - Missing that days work goal
+    - (beta) no long work day during the week
+    - if using multiple machines: syncing issue caused by the other machines data being late by more than 1 day
+    - if using multiple machines: syncing issue caused by the other machine not checking in for 7 days. so you need to use each machine at least once a week so we know the software is still running.
 
+
+## discord
+- you set up the bot as described elsewhere. it will dm you and a friend
+- the bot is used by a lot of other features as the main way to communicate with you (also it uses popups on your computer).
+- the code handles there being multiple pending questions by requiring you to use the discord respond feature if there are multiple messages. if there's only 1 message then you don't need to use the reply function
+- bot only responds in set periods for functions. you can't chat with it, and you can't do any commands to bring it online. it's only looking at your chat with it when it needs a responce to something.
 
 ## pc vs laptops and multi-machine use
 - the code is setup to have a pc as its main machine. pc's are easier to work with than laptops. You'd need to edit the code to have it use only laptop(s).

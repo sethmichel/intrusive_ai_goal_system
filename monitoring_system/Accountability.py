@@ -281,7 +281,7 @@ class Accountability:
             if key in self._shown:
                 continue
             self._shown.add(key)
-            outcome = ("It's in beta, so missing it isn't reported." if st["beta"] else
+            outcome = (Photo_Checks.free_miss_reason(st["alarm"]) if st["beta"] else
                        "Missing it goes in your friend's report.")
             label = f"photo check {check['label']}"
             if level is None:
@@ -310,10 +310,11 @@ class Accountability:
             if key in self._shown:
                 continue
             self._shown.add(key)
-            self.ui.call(self.ui.show_message, "Photo check missed (beta)",
+            alarm = Photo_Checks.alarm_window(check, first, last) is not None
+            self.ui.call(self.ui.show_message, "Wake-up alarm missed" if alarm else "Photo check missed (beta)",
                          f"{check['name']} (photo check {check['label']}) wasn't done for "
-                         f"{Photo_Checks.period_label(first, last)}. It's in beta, so it doesn't go in your friend's "
-                         f"report this time; after beta it will.")
+                         f"{Photo_Checks.period_label(first, last)}. {Photo_Checks.free_miss_reason(alarm)} "
+                         f"{'From then on it will be.' if alarm else 'After beta it will.'}")
 
     def choose_check_photo(self, check_id, name):
         """On the Tk thread (a popup button): pick a photo, then check it in the background."""

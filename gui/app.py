@@ -2051,6 +2051,7 @@ class FriendReportsScreen(ttk.Frame):
     SECTION_LABELS = {
         Violations.WORK: "Work",
         Violations.PHOTO_CHECK: "Photo check",
+        Violations.ALARM: "Wake-up alarm",
         Violations.LIBRARY: "Library",
         Violations.GOAL: "Long-term goal",
         Violations.APP_CLOSED: "Tracker closed",

@@ -82,7 +82,7 @@ BLOCKED_CONTENT_PATH = os.path.join(SECRETS_DIR, "activity_tracker_blocked_conte
 # what work mode allows (see Work_Allow_List.py for the format); also personal, so it lives here too
 WORK_ALLOW_LIST_PATH = os.path.join(SECRETS_DIR, "activity_tracker_work_mode_allow_list_SECRETS.json")
 # Discord bot token, the friend's user id and your own words for each kind of violation, see Discord_Notifier.py
-DISCORD_INFO_PATH = os.path.join(SECRETS_DIR, "activity_tracker_discord_info_SECRETS.txt")
+DISCORD_INFO_PATH = os.path.join(SECRETS_DIR, "activity_tracker_discord_info_SECRETS.json")
 # long-term goals and their subgoals: names, dates, everything (Long_Term_Goals.py). Goals are secret like API
 # keys: code and docs only ever say goal 1 / subgoal, never what they are about
 GOALS_SECRETS_PATH = os.path.join(SECRETS_DIR, "activity_tracker_goals_SECRETS.json")
@@ -274,6 +274,8 @@ ALARM_LAST_CHECK = (23, 50)  # not set yet: the PC wakes again at 11:50 PM to sa
 ALARM_LAST_CHECK_STAY_AWAKE_MINUTES = 5  # ...for this long
 ALARM_IDLE_POLL_SECONDS = 600  # outside those times your DMs are read this often
 ALARM_OPT_OUT_AFTER_MONTHS = 1  # it can be turned off this long after it was turned on (and that's a violation)
+ALARM_GRACE_DAYS = 2  # its first mornings after being turned on: a missed one isn't a violation (time to check that
+                      # Discord's notifications reach you)
 ALARM_JUDGE_ANYWAY_HOURS = 24  # a morning is judged even if Discord couldn't be read for this long after it
 
 # ── long-term goals (Long_Term_Goals.py) ──

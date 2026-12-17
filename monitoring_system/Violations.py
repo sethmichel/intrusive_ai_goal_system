@@ -66,28 +66,30 @@ PATH = Sync.own_path(Sync.VIOLATIONS, LOCAL_PATH)
 WORK = "work"
 LIBRARY = "library"  # v1.6-v1.7 library visits (replaced by photo checks in v1.8); kept so old violations show
 PHOTO_CHECK = "photo_check"  # v1.8 (Photo_Checks.py): a missed period, or changing / deleting / re-adding a check
+ALARM = "alarm"  # v1.8: a missed wake-up alarm photo (Photo_Checks.judge), or turning the alarm off (Alarm.judge)
+PHOTO_SECTIONS = (PHOTO_CHECK, ALARM)  # rechecked by Photo_Checks.recheck
 GOAL = "goal"
 APP_CLOSED = "app"
 UPDATE_WINDOW = "update"
 SYNC_LATE = "sync_late"  # the other machine's data arrived over a day late (Sync_Checks.py)
 WENT_SILENT = "went_silent"  # the other machine hasn't checked in for a week (Sync_Checks.py)
 
-# report order; each section's intro is your own words from the Discord info file, or the default
+# report order; each section's intro is your own words from the Discord info file (its key), or the default
 SECTIONS = (
-    (WORK, "failed_workgoal_message", "Work goals:"),
+    (WORK, "failed_daily_work_goal_message", "Work goals:"),
     (PHOTO_CHECK, "photo_check_message", "Photo checks (things I have to prove with a photo an AI checks; "
                                          "each one only goes by its number here):"),
-    (LIBRARY, "library_message", "Library visits:"),
+    (ALARM, "alarm_check_message", "Wake-up alarm (I have to send a photo proving I'm up right after my alarm):"),
+    (LIBRARY, None, "Library visits:"),  # old violations only: no key of its own
     (GOAL, "failed_subgoal_message", "Long-term goal:"),
-    (APP_CLOSED, "app_exited_out_message", "The activity tracker was shut off:"),
+    (APP_CLOSED, "app_closed_message", "The activity tracker was shut off:"),
     (UPDATE_WINDOW, "update_window_mode_message",
      "I opened an update window (it lets me close the activity tracker for a while, to fix it):"),
     (SYNC_LATE, "synced_late_message",
      "One of my computers didn't sync its activity tracker data in time (my PC and laptop share it):"),
-    (WENT_SILENT, "went_silent_message",
+    (WENT_SILENT, "device_went_silent_message",
      "One of my computers stopped checking in (its activity tracker hasn't run):"),
 )
-LEGACY_INTRO_KEYS = {WORK: Discord_Notifier.LEGACY_MESSAGE_KEY}
 
 WAITING = "waiting"
 SENT = "sent"
@@ -272,12 +274,12 @@ def last_report():
 
 
 def build_report(violations, now):
-    lines = [f"Report from Seth's malware, {now:%A, %B} {now.day}:"]
+    lines = [f"Report from the malware, {now:%A, %B} {now.day}:"]
     for section, key, default in SECTIONS:
         items = [v for v in violations if v.get("section") == section]
         if not items:
             continue
-        intro = Discord_Notifier.load_section_message(key, LEGACY_INTRO_KEYS.get(section)) or default
+        intro = (Discord_Notifier.load_section_message(key) if key else None) or default
         lines += ["", intro, *[f"- {v['text']}" for v in items]]
     lines += ["", REPORT_TIMING_NOTE]
     return "\n".join(lines)
@@ -294,7 +296,7 @@ def preview_report(now):
            if v.get("status") == WAITING and (_parse(v.get("due_at")) or now) <= report_at
            and not (v.get("excusable_by_pass") and v.get("day") in passes)]
     # photo check texts as they'd go out now: whether a check's name is shown can change after it was recorded
-    due = [dict(v, text=_recheck(v, now) or v.get("text")) if v.get("section") == PHOTO_CHECK else v for v in due]
+    due = [dict(v, text=_recheck(v, now) or v.get("text")) if v.get("section") in PHOTO_SECTIONS else v for v in due]
     return build_report(due, report_at) if due else None
 
 
@@ -310,8 +312,7 @@ def syncing_report(now):
 
 
 def _send_copy_to_user(text):
-    ok, why, _, _ = Discord_Notifier.send_to_user(text)
-    return ok, why
+    return Discord_Notifier.send_to_user(text)
 
 
 def send_due_report(now=None, send=None, push=None, send_copy=None, on_progress=None):
@@ -339,7 +340,7 @@ def _recheck(violation, now):
     try:
         if violation.get("section") == WORK:
             from Work_Goals import recheck  # here: Work_Goals imports this module
-        elif violation.get("section") == PHOTO_CHECK:
+        elif violation.get("section") in PHOTO_SECTIONS:
             from Photo_Checks import recheck  # here: Photo_Checks imports this module
         else:
             return violation.get("text")

@@ -12,6 +12,7 @@ import Sync
 import Violations
 from App_Log import log
 from Config import (
+    ALARM_GRACE_DAYS,
     ALARM_PROOF_MINUTES,
     DAY_JUDGE_DELAY_SECONDS,
     PHOTO_CHECK_BETA_DAYS,
@@ -75,7 +76,8 @@ A check:
 The wake-up alarm (step h; Alarm_Times.py has its data, Alarm.py the bot): one "every day" check can be linked to it.
 From the day after it's linked, that check's photo each day has to be sent between the alarm and ALARM_PROOF_MINUTES
 after it (alarm_window), by DM to the bot (submit_alarm_photo) or here like any other. Its own due time is wiped, and
-the alarm time changing from day to day is never a violation. A missed alarm counts even in beta. A DMed photo has
+the alarm time changing from day to day is never a violation. A missed alarm counts even in beta, but not in the
+alarm's first ALARM_GRACE_DAYS mornings after it's turned on (Alarm_Times.grace_on). A DMed photo has
 no EXIF date to go by: Discord's own time for the message is when it was "taken" and sent. While it's linked (and for
 the rest of the day it's unlinked), its schedule and due time can't be changed and it can't be deleted.
 
@@ -87,7 +89,7 @@ copy waits in data/photo_checks/pending/ (local, never synced) only while Claude
 retries it every VISION_RETRY_SECONDS, and it counts as sent at the time it was sent. A period with a photo still
 waiting for Claude isn't judged until Claude answers.
 
-Violations (section Violations.PHOTO_CHECK; the free pass never applies):
+Violations (section Violations.PHOTO_CHECK, a missed wake-up alarm Violations.ALARM; the free pass never applies):
   - a finished period without enough approved photos: one per period (key photo-check-<id>-<first>-<last>),
     rechecked against the newest data before the report (recheck). Not in beta.
   - changing a check's schedule, its prompt or its due time (one each, not in beta)
@@ -617,9 +619,20 @@ def period_result(check, first, last, schedule, subs):
             "done": len(approved) >= need}
 
 
+def free_miss_reason(alarm):
+    """Why a missed period (is_beta_period) isn't reported, for popups; alarm: whether it's a wake-up alarm day."""
+    if alarm:
+        return (f"It's one of the wake-up alarm's first {ALARM_GRACE_DAYS} mornings, so missing it isn't reported (time "
+                f"to make sure Discord's notifications reach you).")
+    return "It's in beta, so missing it isn't reported."
+
+
 def is_beta_period(check, first, last):
-    """Whether a period was still in beta at its deadline (missing it isn't a violation). Never for the wake-up alarm."""
-    return alarm_window(check, first, last) is None and deadline(check, first, last) <= check["beta_until"]
+    """Whether missing the period isn't a violation: it was still in beta at its deadline, or, for a wake-up alarm
+    day (where the check's beta never counts), it's one of the alarm's first ALARM_GRACE_DAYS mornings."""
+    if alarm_window(check, first, last) is not None:
+        return check["alarm"].grace_on(first)
+    return deadline(check, first, last) <= check["beta_until"]
 
 
 def status(check, now, subs=None):
@@ -1153,7 +1166,8 @@ def judge(now=None):
             if is_beta_period(check, first, last):
                 beta_misses.append((check, first, last))
                 continue
-            Violations.record(Violations.PHOTO_CHECK, period_key(check, first, last),
+            section = Violations.ALARM if alarm_window(check, first, last) is not None else Violations.PHOTO_CHECK
+            Violations.record(section, period_key(check, first, last),
                               _period_text(check, first, last, result), ends, day=last, now=now)
         for key, text, at in change_violations(check, oldest):
             Violations.record(Violations.PHOTO_CHECK, key, text, at, now=now)
@@ -1299,7 +1313,7 @@ Missing a check
 - You're reminded with a popup {_hours(min(PHOTO_CHECK_REMINDER_HOURS))} before the next photo is due, and, when there's more than a day to take it, also {_hours(max(PHOTO_CHECK_REMINDER_HOURS))} before (the day before).
 
 The wake-up alarm (Home > Alarm)
-- One check that's due every day can be linked to your wake-up alarm. From the next day on, its photo has to be sent within {ALARM_PROOF_MINUTES} minutes of the alarm, every day; a missed one goes in your friend's report, even in beta.
+- One check that's due every day can be linked to your wake-up alarm. From the next day on, its photo has to be sent within {ALARM_PROOF_MINUTES} minutes of the alarm, every day; a missed one goes in your friend's report, even in beta. Only the first {ALARM_GRACE_DAYS} mornings after you turn the alarm on are free, so you can make sure Discord's notifications reach you.
 - The bot asks you for tomorrow's alarm on Discord in the evening. Without an answer by midnight, the last alarm time stays. Nothing changes a morning's alarm after midnight.
 - Send the photo to the bot on Discord (that's what counts as when it was taken), or here with its original date in it.
 - Linking wipes the check's own due time. While it's linked, its schedule and due time can't be changed and it can't be deleted; you can link another check instead.

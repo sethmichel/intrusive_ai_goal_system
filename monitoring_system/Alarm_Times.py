@@ -3,9 +3,10 @@ import re
 import uuid
 from datetime import date, datetime, time as dtime, timedelta
 
+import Discord_Inbox
 import Sync
-from Config import (ACCOUNTABILITY_DIR, ALARM_EARLIEST_HOUR, ALARM_JUDGE_ANYWAY_HOURS, ALARM_LATEST_HOUR,
-                    ALARM_PROOF_MINUTES)
+from Config import (ACCOUNTABILITY_DIR, ALARM_EARLIEST_HOUR, ALARM_GRACE_DAYS, ALARM_JUDGE_ANYWAY_HOURS,
+                    ALARM_LATEST_HOUR, ALARM_PROOF_MINUTES)
 from Device import DEVICE
 from Json_Files import locked, read_json, write_json
 
@@ -27,9 +28,10 @@ Every change counts from the next day on, so nothing done in the morning can mov
     none yet: id "discord-<message id>", "at" = when Discord got the message, not when it was read)
 The alarm time of a day without its own is the last one before it.
 
-alarm_bot.json (data/accountability/, this machine only) is what the bot remembers: {"channel_id", "last_seen_id" (the
-last message handled), "read_until" (your DMs were read up to here), "asked" {"day", "at", "final"}, "told" (the id of
-the last time event it sent a reminder or confirmation for), "woke_you" (the last day it DMed you at the alarm)}.
+alarm_bot.json (data/accountability/, this machine only) is what the bot remembers: {"asked" {"day", "at", "final"},
+"told" (the id of the last time event it sent a reminder or confirmation for), "woke_you" (the last day it DMed you at
+the alarm)}. Where your DMs were read up to is Discord_Inbox.py's (it took over "channel_id", "last_seen_id" and
+"read_until" from this file).
 '''
 
 LOCAL_PATH = os.path.join(ACCOUNTABILITY_DIR, Sync.ALARM)
@@ -93,11 +95,13 @@ class Alarm:
         self.on_since = None  # when it was last turned on
         self.linked_at = None  # when the current check was linked
         self.offs = []  # every "off" event
+        self.first_days = []  # the first alarm day after each time it was turned on (grace_on)
         for e in events:
             at = _parse(e["at"])
             if e.get("type") == LINKED and e.get("check"):
                 if self.check is None:
                     self.on_since = at
+                    self.first_days.append(at.date() + timedelta(days=1))
                 self.check, self.linked_at = e["check"], at
                 self.links.append((at.date() + timedelta(days=1), e["check"], e))
             elif e.get("type") == OFF and self.check is not None:
@@ -119,6 +123,12 @@ class Alarm:
             if first <= day:
                 found = check
         return found
+
+    def grace_on(self, day):
+        """Whether `day` is one of the first ALARM_GRACE_DAYS mornings since the alarm was (last) turned on: missing
+        it isn't a violation. Linking another check doesn't start a new grace."""
+        starts = [first for first in self.first_days if first <= day]
+        return bool(starts) and day < starts[-1] + timedelta(days=ALARM_GRACE_DAYS)
 
     def ever_linked(self, check_id):
         return any(c == check_id for _, c, _ in self.links)
@@ -200,5 +210,5 @@ def save_state(state):
 def read_past(moment, now):
     """Whether your DMs were read up to `moment` on this machine, so a photo sent by then would be known (or reading
     them has failed for so long that it doesn't wait anymore)."""
-    until = _parse(load_state().get("read_until"))
+    until = Discord_Inbox.read_until()
     return (until is not None and until >= moment) or now >= moment + timedelta(hours=ALARM_JUDGE_ANYWAY_HOURS)

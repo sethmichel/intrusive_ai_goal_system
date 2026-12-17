@@ -39,6 +39,7 @@ import AI_Addition  # noqa: E402
 import Alarm  # noqa: E402
 import Alarm_Times  # noqa: E402
 import Claude_Vision  # noqa: E402
+import Discord_Inbox  # noqa: E402
 import Discord_Notifier  # noqa: E402
 import Home_Checklist  # noqa: E402
 import Photo_Checks as PC  # noqa: E402
@@ -105,14 +106,15 @@ class FakeDiscord:
                               "attachments": list(attachments), "answers": answers})
         return str(mid)
 
-    def user_says(self, at, text, edited=None):
-        return self._add(at, True, text, edited=edited)
+    def user_says(self, at, text, edited=None, answers=""):
+        """answers: the id of the message it's a Discord Reply to."""
+        return self._add(at, True, text, edited=edited, answers=answers)
 
-    def user_sends(self, at, data=None):
+    def user_sends(self, at, data=None, answers=""):
         self._n = getattr(self, "_n", 0) + 1
         url = f"https://cdn.discordapp.com/{self._n}.jpg"
         self.files[url] = jpeg() if data is None else data
-        return self._add(at, True, "", [{"id": str(self._n), "url": url, "name": "IMG.jpg"}])
+        return self._add(at, True, "", [{"id": str(self._n), "url": url, "name": "IMG.jpg"}], answers)
 
     def open_user_dm(self):
         return (None, "offline") if self.down else ("123", "")
@@ -123,11 +125,13 @@ class FakeDiscord:
         return [m for m in sorted(self.messages, key=lambda m: int(m["id"])) if int(m["id"]) > int(after)
                 and m["sent_at"] <= self.now], ""
 
-    def reply_in_channel(self, channel, text, reply_to=None):
+    def post_to_user(self, channel, text, reply_to=None):
         if self.down:
-            return False
-        self._add(self.now, False, text, answers=reply_to or "")
-        return True
+            return []
+        return [self._add(self.now, False, text, answers=reply_to or "")]
+
+    def last_bot_message(self, containing):
+        return next(m["id"] for m in reversed(self.messages) if not m["mine"] and containing in m["text"])
 
     def download_attachment(self, url):
         return (None, "offline", True) if self.down else (self.files[url], "", False)
@@ -173,8 +177,11 @@ def claude_down(path, name, prompt):
 discord, wake, idle = FakeDiscord(), FakeWake(), [99999]
 
 
+Discord_Inbox.discord = discord
+
+
 def make_bot():
-    return Alarm.AlarmBot(discord, wake, lambda: idle[0], verdict(True), wakes=True)
+    return Alarm.AlarmBot(wake, lambda: idle[0], verdict(True), wakes=True)
 
 
 bot = make_bot()
@@ -215,8 +222,8 @@ other = PC.create_check("Example other", DAILY, False, PROMPT, photo_file(), pho
 weekly = PC.create_check("Example weekly", dict(DAILY, unit="week"), False, PROMPT, photo_file(), photo_file(), t(1, 12))
 check("off: no wake-ups, nothing read or asked", tick(t(1, 20)) == [] and wake.armed is None and not wake.held)
 check("refused without your Discord id", "Discord" in refused(lambda: Alarm.turn_on(main_id, "7:00 am", t(1, 20))))
-with open(os.path.join(SCRATCH, "secrets", "activity_tracker_discord_info_SECRETS.txt"), "w") as f:
-    f.write("bot_token=x\nuser_snowflake_id=1\n")
+with open(os.path.join(SCRATCH, "secrets", "activity_tracker_discord_info_SECRETS.json"), "w") as f:
+    json.dump({"bot_token": "x", "user_snowflake_id": "1"}, f)
 check("a weekly check refused", "every day" in refused(lambda: Alarm.turn_on(weekly, "7:00 am", t(1, 20))))
 check("a bad time refused", refused(lambda: Alarm.turn_on(main_id, "11:00 am", t(1, 20))))
 check("no alarm time while it's off", "off" in refused(lambda: Alarm.set_alarm_time("7:00 am", t(1, 20))))
@@ -306,10 +313,13 @@ discord.user_sends(t(3, 6, 31))
 bot.on_resume(t(3, 6, 27, 2))
 said = tick(t(3, 6, 31, 30))
 check("a photo in before the bot got to it: no alarm DM", len(said) == 1 and "Approved" in said[0], said)
-idle[0] = 3
+idle[0] = 3  # touched at 6:42:57
 check("someone at the keyboard: no sleep", not bot.back_to_sleep(t(3, 6, 43)))
+idle[0] = 7 * 60 + 3
+check("...not while it was touched under 10 minutes ago", not bot.back_to_sleep(t(3, 6, 50)))
+idle[0] = 10 * 60 + 3
+check("...but asleep once nobody touched it for 10 minutes", bot.back_to_sleep(t(3, 6, 53)))
 idle[0] = 99999
-check("...not later either", not bot.back_to_sleep(t(3, 6, 50)))
 asked = [bool(tick(t(3, 19) + timedelta(minutes=m))) for m in range(0, 290, 10)]
 check("every 30 minutes from 7 PM", [i * 10 for i, a in enumerate(asked) if a] == list(range(0, 290, 30)), asked)
 check("the question says a reply works", "Answer like" in discord.bot_said()[-1])
@@ -350,6 +360,15 @@ v = missed(main_id, 4)
 check("a violation, in beta too", v is not None)
 check("in that morning's report", v and v["due_at"] == "2026-12-04T09:00:00", v)
 check("its text says alarm, not the name", v and "alarm" in v["text"] and "#1" in v["text"] and "Example" not in v["text"], v)
+
+print("the first 2 mornings are free")
+alarm = Alarm_Times.load()
+check("grace: the 2 mornings after turning it on, not the day it was turned on or after",
+      [alarm.grace_on(date(2026, 12, d)) for d in (1, 2, 3, 4)] == [False, True, True, False])
+main = PC.find_check(main_id)
+check("a missed grace morning isn't a violation (judged like beta)", PC.is_beta_period(main, date(2026, 12, 3), date(2026, 12, 3))
+      and not PC.is_beta_period(main, date(2026, 12, 4), date(2026, 12, 4)))
+check("the popup says why", "first 2 mornings" in PC.free_miss_reason(True))
 
 print("Discord or Claude down")
 discord.down = True
@@ -396,16 +415,76 @@ check("a photo from before the alarm refused", status == "error" and "wake-up al
 status, message = PC.submit_photo(main_id, photo_file(t(10, 9, 32)), t(10, 9, 33), check_fn=verdict(True))
 check("one from after it counts", status == PC.APPROVED, message)
 
-print("the joke's yes / no in the same DMs")
-replies = [("1", "7:30 am"), ("2", "yes")]
-answers = []
-Discord_Notifier.user_replies = lambda channel, after: replies
-Discord_Notifier.reply_in_channel = lambda channel, text, reply_to=None: answers.append(text) or True
-entry = {"channel_id": "1", "message_id": "0", "decision": None}
-AI_Addition._read_replies({}, entry)
-check("an alarm time isn't answered as a yes/no", entry["decision"] == "yes" and len(answers) == 1, answers)
+print("two questions at once: only a Reply counts (Discord_Inbox)")
 discord.user_says(t(11, 8, 55), "yes")
-check("and the alarm ignores a yes", tick(t(11, 8, 56)) == [])
+check("no question open: the alarm ignores a yes", tick(t(11, 8, 56)) == [])
+AI_Addition.write_addition = lambda text: "Example joke"
+discord.now = t(11, 9, 28)
+AI_Addition._ask(AI_Addition._load(), "2026-12-11", t(11, 9, 28), "Example report")
+joke = AI_Addition._load()["2026-12-11"]
+check("the joke's question is asked in the same DM", joke["message_id"] and "Example joke" in discord.bot_said()[-1])
+discord.user_says(t(11, 9, 29), "yes")
+said = tick(t(11, 9, 29, 30))
+check("the only question open: a plain answer is for it", said == ["Got it, added it."]
+      and AI_Addition._load()["2026-12-11"]["decision"] == "yes", said)
+said = tick(t(11, 9, 30, 10))
+check("the alarm DM is a second question", len(said) == 1 and "Good morning" in said[0], said)
+wake_up_call = discord.last_bot_message("Good morning")
+discord.user_says(t(11, 9, 31), "no")
+said = tick(t(11, 9, 31, 30))
+check("two open and no Reply: nobody takes it, the bot says to use Reply", len(said) == 1 and "2 questions" in said[0]
+      and "Reply" in said[0] and AI_Addition._load()["2026-12-11"]["decision"] == "yes", said)
+check("...and lists them, without the check's name", "this morning's alarm" in said[0] and "joke" in said[0]
+      and "Example" not in said[0], said)
+check("said once", tick(t(11, 9, 32)) == [])
+discord.user_sends(t(11, 9, 32, 30))
+said = tick(t(11, 9, 33))
+check("a photo without Reply isn't taken either", len(said) == 1 and "2 questions" in said[0]
+      and not PC.period_result(PC.find_check(other), date(2026, 12, 11), date(2026, 12, 11), DAILY,
+                               PC.submissions())["done"], said)
+discord.user_sends(t(11, 9, 33, 30), answers=wake_up_call)
+said = tick(t(11, 9, 34))
+check("a photo as a Reply to the alarm DM counts", len(said) == 1 and "Approved" in said[0], said)
+discord.user_says(t(11, 9, 35), "no")
+said = tick(t(11, 9, 35, 30))
+check("the photo's in: the joke is the only question again", said == ["OK, not adding it."]
+      and AI_Addition._load()["2026-12-11"]["decision"] == "no", said)
+answer = discord.last_bot_message("OK, not adding it.")
+discord.user_says(t(11, 9, 36), "yes", answers=answer)
+said = tick(t(11, 9, 36, 30))
+check("a Reply to the bot's answer counts for its question", said == ["Got it, added it."], said)
+discord.user_says(t(11, 9, 37), "7:30 am", answers=joke["message_id"])
+said = tick(t(11, 9, 37, 30))
+check("a time as a Reply to the joke goes to the joke, not the alarm", said == ["I only understand yes or no. "
+      "Without a yes, it isn't added."] and not Alarm_Times.load().answered(date(2026, 12, 12)), said)
+text, record = AI_Addition.take_approved("2026-12-11")
+check("the report takes the last answer", text and "Example joke" in text and record["decision"] == "yes")
+discord.user_says(t(11, 9, 40), "no", answers=joke["message_id"])
+said = tick(t(11, 9, 40, 30))
+check("a Reply after the report: too late", len(said) == 1 and "Too late" in said[0], said)
+discord.user_says(t(11, 11, 1), "no")  # (take_approved closes it at the real clock's now; it's over at 11 anyway)
+check("not a Reply, nothing open: nobody answers", tick(t(11, 11, 1, 30)) == [])
+fwd = {"id": Discord_Notifier.snowflake_at(t(11, 9, 42)), "author": {"id": "1"}, "content": "",
+       "message_reference": {"type": 1, "message_id": joke["message_id"]}}
+check("a forwarded message isn't a Reply", Discord_Notifier._message(fwd, "1")["answers"] == "")
+fwd["message_reference"] = {"message_id": joke["message_id"]}
+check("a Reply is", Discord_Notifier._message(fwd, "1")["answers"] == joke["message_id"])
+
+print("a question too long for one message")
+real_post = discord.post_to_user
+discord.post_to_user = lambda channel, text, reply_to=None: (real_post(channel, text + " (1/2)", reply_to)
+                                                             + real_post(channel, text + " (2/2)"))
+got = []
+Discord_Inbox.register("test", lambda m, q, now: (got.append(q and q["key"]) or True, None))
+discord.now = t(11, 12)
+last = Discord_Inbox.ask("test", "k", "a test question", "Example question", t(11, 13), t(11, 12))
+discord.post_to_user = real_post
+check("asking gives back the last piece's id", last == discord.last_bot_message("(2/2)"))
+discord.user_says(t(11, 12, 1), "an answer", answers=discord.last_bot_message("(1/2)"))
+discord.now = t(11, 12, 2)
+Discord_Inbox.read(t(11, 12, 2))
+check("a Reply to any of its pieces answers it", got == ["k"], got)
+Discord_Inbox.close("test", "k", t(11, 12, 2))
 
 print("home screen")
 items = [i["text"] for i in Home_Checklist.build(t(11, 12), {}) if i["kind"] == Home_Checklist.PHOTO_CHECK]
@@ -435,7 +514,7 @@ with open(os.path.join(SYNC, "laptop", Alarm_Times.Sync.ALARM), "w", encoding="u
 check("a time the laptop took counts here", Alarm_Times.load().window_on(date(2026, 12, 15), other)[0] == t(15, 8, 15))
 mid = discord.user_says(t(14, 20), "5:00 am")
 discord.now = t(14, 20, 1)
-discord.reply_in_channel("123", "Already set (the laptop said)", reply_to=mid)
+discord.post_to_user("123", "Already set (the laptop said)", reply_to=mid)
 said = tick(t(14, 22))
 check("a message the other machine answered isn't answered again", not any("already set" in x for x in said), said)
 check("the laptop's time is reminded", len(said) == 1 and "8:15 AM" in said[0], said)
@@ -461,11 +540,29 @@ check("woken for the report: not asleep while the report holds it", not bot.back
 wake.other = set()
 tick(t(15, 9, 1))
 check("asleep again once the report let go", bot.back_to_sleep(t(15, 9, 1, 5)) and wake.slept == slept + 2)
+print("input right after a wake-up isn't a person (12/17)")
+bot.on_resume(t(16, 8, 47))
+wake.other = {"friend report"}
+idle[0] = 50  # input at 8:47:10, 10 seconds after the wake-up
+tick(t(16, 8, 48))
+check("input in the first 30 seconds: still put back to sleep once the report lets go",
+      not bot.back_to_sleep(t(16, 8, 48)))
+wake.other = set()
+idle[0] = 14 * 60 - 10
+tick(t(16, 9, 1))
+check("...and it is", bot.back_to_sleep(t(16, 9, 1)) and wake.slept == slept + 3)
+slept += 1
 bot.on_resume(t(15, 9, 20))
 idle[0] = 30
 tick(t(15, 9, 40))
 check("woken for the report, then used: stays awake", not bot.back_to_sleep(t(15, 9, 40, 5))
       and wake.slept == slept + 2)
+idle[0] = 5  # touched again 5 minutes after the first touch: someone is really using it
+tick(t(15, 9, 45))
+check("...used again minutes later: left to Windows", not bot.back_to_sleep(t(15, 9, 45, 5))
+      and bot._woke_at is None)
+idle[0] = 20 * 60
+check("...even once it's idle", not bot.back_to_sleep(t(15, 10, 10)) and wake.slept == slept + 2)
 idle[0] = 99999
 bot.on_resume(t(15, 13))  # woken by something else (a person, Windows)
 tick(t(15, 13, 20))
@@ -477,6 +574,12 @@ Alarm.turn_off(datetime(2027, 1, 1, 20))
 Alarm.judge(datetime(2027, 1, 1, 20, 1))
 off = [v for k, v in violations().items() if k.startswith(Alarm.OFF_KEY)]
 check("a violation", len(off) == 1 and "wake-up alarm" in off[0]["text"])
+check("in the report's alarm section", off[0]["section"] == Violations.ALARM)
+alarm_misses = [v for k, v in violations().items() if k.startswith("photo-check-") and "alarm" in v["text"]]
+check("missed mornings are in the alarm section too", alarm_misses and
+      all(v["section"] == Violations.ALARM for v in alarm_misses), [v["section"] for v in alarm_misses])
+report = Violations.build_report(alarm_misses[:1], datetime(2027, 1, 2, 9))
+check("the report puts them under the alarm heading", "Wake-up alarm (" in report and "Photo checks (" not in report, report)
 check("its text survives the recheck", PC.recheck(off[0], datetime(2027, 1, 2, 9)) == off[0]["text"])
 alarm = Alarm_Times.load()
 check("no alarm from the next day on", alarm.window_on(date(2027, 1, 2)) is None

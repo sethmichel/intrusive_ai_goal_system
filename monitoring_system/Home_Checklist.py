@@ -197,7 +197,8 @@ def _photo_check_items(now, checks, subs):
                     items.append(_item(group, MISSED, PHOTO_CHECK,
                                        f"{title}: missed {label}, {len(result['approved'])} of "
                                        f"{_photos(result['required'])} approved"
-                                       + (" (beta: not reported)" if beta else ""), ends))
+                                       + ((" (alarm's first days: not reported)" if Photo_Checks.alarm_window(check, first, last)
+                                          else " (beta: not reported)") if beta else ""), ends))
             elif first <= last_day:
                 upcoming.setdefault(group, []).append((first, last, schedule, ends))
         for group, labels in done.items():
@@ -219,7 +220,10 @@ def _need_text(title, st):
                  f"{Photo_Checks.clock(st['alarm'][1])}")
     elif st["needed"] > 1:
         text += ", on different days"
-    return text + (" (beta: missing it isn't reported)" if st["beta"] else "")
+    if not st["beta"]:
+        return text
+    return text + (" (the alarm's first days: missing it isn't reported)" if st["alarm"] else
+                   " (beta: missing it isn't reported)")
 
 
 def _upcoming_photos(group, title, check, periods, now):

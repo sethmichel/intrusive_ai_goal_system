@@ -1,8 +1,7 @@
 import os
-import threading
 from datetime import datetime, time as dtime, timedelta
 
-import Alarm_Times
+import Discord_Inbox
 import Discord_Notifier
 from App_Log import log
 from Config import (ACCOUNTABILITY_DIR, AI_ADDITION_ASK_MINUTES_BEFORE, AI_ADDITION_ENABLED, AI_ADDITION_MODEL,
@@ -16,8 +15,11 @@ Claude Haiku (Config.AI_ADDITION_MODEL), sent right after the report, and ONLY i
   1. AI_ADDITION_ASK_MINUTES_BEFORE (10) minutes before DIGEST_HOUR (8:50 AM), if a report with violations is due
      at 9: Claude writes the addition from the report as it stands then, and the bot DMs YOU (user_snowflake_id in
      the Discord info file, never the friend) the text, asking for yes or no. No popup on the PC: Discord only.
-  2. Every accountability check until the report goes out, your replies are read. "yes" -> the bot answers "Got it,
-     added it."; "no" -> "OK, not adding it."; anything else -> it says so. The latest yes/no counts.
+  2. Every accountability check until the report goes out, your DMs are read (Discord_Inbox.py, where the question
+     is registered). A message of yours is an answer when it's a Discord Reply to the question, or when the question
+     is the only one open; with another one open too (the wake-up alarm's photo), only a Reply counts and the bot
+     tells you so. "yes" -> the bot answers "Got it, added it."; "no" -> "OK, not adding it."; anything else -> it
+     says so. The latest yes/no counts.
   3. When the report is sent (Violations.send_due_report), it calls take_approved(slot): Claude's text if your last
      reply was yes, else None (no, nothing, or something else). Then this machine stops reading replies; a later
      reply is ignored. The report itself never waits for any of this.
@@ -29,13 +31,16 @@ Claude Haiku (Config.AI_ADDITION_MODEL), sent right after the report, and ONLY i
   addition just doesn't mention it.
 
 Local state (this machine only): data/accountability/ai_addition.json
-  {slot date: {"asked_at", "channel_id", "message_id", "ai_text", "decision": "yes"|"no"|None, "closed"}}
+  {slot date: {"asked_at", "message_id", "ai_text", "decision": "yes"|"no"|None, "closed"}}
 The report record in violations.json keeps the report's text and the addition with its decision (Violations.py).
 '''
 
 STATE_PATH = os.path.join(ACCOUNTABILITY_DIR, "ai_addition.json")
 KEPT_SLOTS = 60
 PREFIX = "Claude's take (I approved this one):\n"
+OWNER = "ai_addition"  # its question in Discord_Inbox: the slot's date
+LABEL = "whether to add Claude's joke/poem to the friend's report (yes or no)"
+ANSWER_HOURS = 2  # the question is over this long after DIGEST_HOUR even if the report never went out
 
 SYSTEM_PROMPT = """You write a short add-on to a daily accountability report. The person ("I"/"me" in the report) \
 built a program on their own computers to make themselves work more and procrastinate less, and asked a friend to \
@@ -65,7 +70,7 @@ It should be about the specific failures in the report, playful teasing of the p
 anything not in the report, and not a lecture. No paragraphs, no title, no hashtags, no emoji, no quotation \
 marks around it. Reply with only the joke or poem."""
 
-_lock = threading.Lock()
+_lock = Discord_Inbox.lock  # the inbox calls _handle with it held; one lock can't deadlock
 _skip_logged = None  # (slot, why) last logged for not asking Claude, so it isn't logged every minute
 
 
@@ -125,9 +130,7 @@ def _decide(text):
 
 def _cant_ask():
     """Why there's no point in writing anything (the report or the question to you can't be sent), or ""."""
-    return (Discord_Notifier.friend_problem()
-            or ("" if Discord_Notifier.load_user_id() else
-                f"your own Discord id ({Discord_Notifier.USER_KEY}) is missing from the Discord info file"))
+    return Discord_Notifier.friend_problem() or Discord_Notifier.user_problem()
 
 
 def tick(now, preview, report_sent):
@@ -155,18 +158,17 @@ def tick(now, preview, report_sent):
                 return
             _ask(state, slot, now, preview())
             return
-        if entry.get("closed") or not entry.get("channel_id"):
+        if entry.get("closed") or not entry.get("message_id"):
             return
-        if report_sent(slot) or now >= report_at + timedelta(hours=2):
-            entry["closed"] = True  # too late: later replies are ignored
-            _save(state)
+        if report_sent(slot) or now >= report_at + timedelta(hours=ANSWER_HOURS):
+            _close(state, slot, now)  # too late: later replies are ignored
             return
-        _read_replies(state, entry)
+    Discord_Inbox.read(now)  # your answers come back through _handle
 
 
 def _ask(state, slot, now, report_text):
-    entry = state[slot] = {"asked_at": _iso(now), "channel_id": None, "message_id": None, "ai_text": None,
-                           "decision": None, "closed": False}
+    entry = state[slot] = {"asked_at": _iso(now), "message_id": None, "ai_text": None, "decision": None,
+                           "closed": False}
     if not report_text:
         entry.update(closed=True, why="nothing to report")
         _save(state)
@@ -182,33 +184,41 @@ def _ask(state, slot, now, report_text):
     question = (f"Your friend's report goes out at {DIGEST_HOUR % 12 or 12}:00 {'AM' if DIGEST_HOUR < 12 else 'PM'}. "
                 f"Claude wrote this to send right after it:\n\n{ai_text}\n\n"
                 f"Reply **yes** to add it, or **no**. No reply (or anything else) by then = it isn't added.")
-    ok, why, channel_id, message_id = Discord_Notifier.send_to_user(question)
-    if ok:
-        entry.update(channel_id=channel_id, message_id=message_id)
+    until = datetime.combine(now.date(), dtime(DIGEST_HOUR)) + timedelta(hours=ANSWER_HOURS)
+    _save(state)  # before asking: your answer may be read (and saved) right after
+    message_id = Discord_Inbox.ask(OWNER, slot, LABEL, question, until, now)
+    state = _load()
+    entry = state[slot]
+    if message_id:
+        entry["message_id"] = message_id
         log("Claude's addition to the report: asked you on Discord")
     else:
-        entry.update(closed=True, why=why)
-        log(f"Claude's addition to the report: written, but you couldn't be asked, so it isn't added: {why}")
+        entry.update(closed=True, why="the question couldn't be sent")
+        log("Claude's addition to the report: written, but you couldn't be asked, so it isn't added")
     _save(state)
 
 
-def _read_replies(state, entry):
-    replies = Discord_Notifier.user_replies(entry["channel_id"], entry.get("last_seen_id") or entry["message_id"])
-    # an alarm time is for the wake-up alarm (Alarm.py), which answers it itself
-    replies = [(message_id, text) for message_id, text in replies or [] if not Alarm_Times.looks_like_time(text)]
-    if not replies:
-        return
-    for message_id, text in replies:
-        decision = _decide(text)
-        entry["last_seen_id"] = message_id
+def _close(state, slot, now):
+    state[slot]["closed"] = True
+    _save(state)
+    Discord_Inbox.close(OWNER, slot, now)
+
+
+def _handle(m, question, now):
+    """One of your messages that answers the question (Discord_Inbox): (handled, the bot's answer)."""
+    slot = question["key"]
+    with _lock:
+        state = _load()
+        entry = state.get(slot)
+        if not entry or entry.get("closed") or not entry.get("ai_text"):
+            return True, "Too late: that question is over, so this answer doesn't change anything."
+        decision = None if m["attachments"] else _decide(m["text"])
         if decision is None:
-            answer = "I only understand yes or no. Without a yes, it isn't added."
-        else:
-            entry["decision"] = decision
-            answer = "Got it, added it." if decision == "yes" else "OK, not adding it."
-        Discord_Notifier.reply_in_channel(entry["channel_id"], answer)
-    _save(state)
-    log(f"Claude's addition to the report: your answer so far: {entry.get('decision') or 'none'}")
+            return True, "I only understand yes or no. Without a yes, it isn't added."
+        entry["decision"] = decision
+        _save(state)
+    log(f"Claude's addition to the report: your answer so far: {decision}")
+    return True, "Got it, added it." if decision == "yes" else "OK, not adding it."
 
 
 def take_approved(slot):
@@ -220,13 +230,16 @@ def take_approved(slot):
         entry = state.get(slot)
         if not entry or not entry.get("ai_text"):
             return None, None
-        if not entry.get("closed") and entry.get("channel_id"):
+        if not entry.get("closed") and entry.get("message_id"):
             try:
-                _read_replies(state, entry)
+                Discord_Inbox.read(datetime.now())
             except Exception as e:  # never hold up the report
                 log(f"WARNING: reading your reply failed: {type(e).__name__}")
-        entry["closed"] = True
-        _save(state)
+            state = _load()
+            entry = state[slot]
+        _close(state, slot, datetime.now())
         record = {"ai_text": entry["ai_text"], "decision": entry.get("decision") or "no reply"}
         return (PREFIX + entry["ai_text"]) if entry.get("decision") == "yes" else None, record
 
+
+Discord_Inbox.register(OWNER, _handle)
