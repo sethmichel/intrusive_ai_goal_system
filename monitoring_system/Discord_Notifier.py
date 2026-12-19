@@ -38,6 +38,8 @@ logged), one JSON object of strings:
     "update_window_mode_message"      an update window was opened
     "photo_check_message"             a photo check period missed, or a check changed / deleted / re-added (v1.8)
     "alarm_check_message"             a wake-up alarm photo missed, or the alarm turned off (v1.8)
+    "oura_bedtime_message"            in bed too late (v2.0)
+    "oura_sleep_data_missing_message" nights in a row without sleep data (v2.0)
     "failed_subgoal_message"          an overdue subgoal, or no next subgoal set in time (long-term goals
                                       themselves have no due date, so they have no message of their own)
     "synced_late_message"             the other computer's data arrived over a day late (two-machine sync)

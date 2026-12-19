@@ -1,7 +1,9 @@
 import threading
+import time
 from datetime import datetime, time as dtime, timedelta
 
 import Alarm_Times
+import Discord_App
 import Discord_Inbox
 import Discord_Notifier
 import Photo_Checks
@@ -14,6 +16,8 @@ from Config import (
     ALARM_ASK_EVERY_MINUTES,
     ALARM_ASK_HOUR,
     ALARM_ASK_STAY_AWAKE_MINUTES,
+    ALARM_CLOSE_DISCORD_MINUTES_BEFORE,
+    ALARM_DISCORD_CLOSED_WAIT_SECONDS,
     ALARM_EARLIEST_HOUR,
     ALARM_GRACE_DAYS,
     ALARM_IDLE_POLL_SECONDS,
@@ -47,16 +51,22 @@ The bot (AlarmBot, run by the tracker every accountability check). It only ever 
     midnight. Not set: the last alarm time stays. You set it by answering with a time (any time before midnight
     counts for the next day, the bot confirms it) only while the next day has none of its own; after that only the
     app changes it, and a time DMed to the bot gets "already set" back.
-  - at the alarm: a DM asking for the photo (once, not if one is in already).
+  - at the alarm: a DM asking for the photo (once, not if one is in already). Discord's app is closed on the computer
+    first (Discord_App.py), or your phone may stay silent: from ALARM_CLOSE_DISCORD_MINUTES_BEFORE the alarm (on both
+    machines, if they're awake), and again right before the DM. If it can't be closed, the DM goes out anyway.
   - the photo: DM it between the alarm and ALARM_PROOF_MINUTES after it. Claude checks it and the bot answers; if it
     isn't accepted you can send another one until the time is up.
   What counts is when Discord got a message, not when this read it, so everything also works late: a PC that was
   asleep reads the missed messages when it wakes up, and a morning isn't judged before your DMs were read past
-  its end (Alarm_Times.read_past). Your DMs are read by Discord_Inbox.py: the question for tomorrow's time and the
-  one for the photo are registered there, so a message of yours comes here when it's a Reply to one of them, when
-  it's the only question open, or when no question is open at all (a time or a photo sent unasked). With another
-  question open too (Claude's joke), you have to use Reply. An answer is sent as a Discord reply to your message;
-  one that already has a reply isn't answered twice (the other machine may have done it).
+  its end (Alarm_Times.read_past). Your DMs are read by Discord_Inbox.py: tomorrow's time is a text question, the
+  morning's photo a photo request, declared (Discord_Inbox.expect) from EARLY_PHOTO_MINUTES before the alarm to
+  LATE_PHOTO_MINUTES after its time is up (so a photo sent before the bot's "good morning" counts, and one a bit off
+  is told "too early" / "too late"). A time comes here when it's a Reply to the time question, the only text question
+  open, or when no text question is open (a time sent unasked); a photo when it's a Reply to the photo request or the
+  only photo request open. Photos nobody asked for aren't the alarm's. With another question of the same kind open
+  too (Claude's joke, another feature's photo), you have to use Reply. The photo goes through
+  Photo_Checks.submit_discord_photo (the message's time is when it was taken). An answer is sent as a Discord reply
+  to your message; one that already has a reply isn't answered twice (the other machine may have done it).
   Who does it: the lead machine, like the judges (a laptop only after the startup wait).
 
 Waking (only where Config.ALARM_WAKES_THIS_MACHINE: the PC; Wake.py): the PC wakes itself
@@ -77,8 +87,8 @@ Waking (only where Config.ALARM_WAKES_THIS_MACHINE: the PC; Wake.py): the PC wak
 HOLD_REASON = "wake-up alarm"
 SET_IT_HERE = "the Alarm button on the Activity Tracker's home screen"
 ASK, REMIND = "ask", "remind"  # what the bot still has to say about tomorrow's alarm in the evening
-EARLY_PHOTO_MINUTES = 60  # a photo this long before the alarm gets a "too early"; other photos are ignored
-LATE_PHOTO_MINUTES = 5  # the same for "too late"
+EARLY_PHOTO_MINUTES = 60  # the photo request opens this long before the alarm (a photo then gets "too early")
+LATE_PHOTO_MINUTES = 5  # ...and closes this long after the photo's time is up (a photo then gets "too late")
 SLEEP_ANYWAY_MINUTES = 10  # back to sleep after this long even if Discord couldn't be read
 REPORT_SOON_MINUTES = 5  # not back to sleep this close to the next time it has to be awake
 WAKE_INPUT_GRACE_SECONDS = 30  # input this soon after a wake-up isn't a person (devices reconnecting; 12/17)
@@ -92,6 +102,15 @@ TIME_Q, PHOTO_Q = "time", "photo"
 
 def _key(kind, day):
     return f"{kind}:{day.isoformat()}"
+
+
+def _photo_label(day, now):
+    """How the inbox names the photo request (shown in Discord: never the check's name)."""
+    return "the photo for this morning's alarm" if day == now.date() else f"the photo for {day_label(day)}'s alarm"
+
+
+def _photo_until(window):
+    return window[1] + _minutes(LATE_PHOTO_MINUTES)
 
 
 # ── turning it on and off (the GUI) ──
@@ -215,19 +234,20 @@ def _minutes(n):
 
 
 class AlarmBot:
-    """`wake` and `idle_seconds` are replaced in tests (and Discord_Inbox.discord)."""
+    """`wake`, `idle_seconds` and `close_discord` are replaced in tests (and Discord_Inbox.discord)."""
 
     def __init__(self, wake=Wake, idle_seconds=seconds_since_last_input, check_fn=None,
-                 wakes=ALARM_WAKES_THIS_MACHINE):
+                 wakes=ALARM_WAKES_THIS_MACHINE, close_discord=Discord_App.close):
         self.wake = wake
         self.idle_seconds = idle_seconds
         self.check_fn = check_fn
         self.wakes = wakes
+        self.close_discord = close_discord
         self._lock = threading.Lock()
         self._woke_at = None  # when the PC woke up for this, until it's asleep again or someone uses it
         self._touched_at = None  # the first input seen since that wake-up (past the grace), if any
         self._read_at = None  # the last time your DMs were read
-        Discord_Inbox.register(OWNER, self._handle, unasked=True)
+        Discord_Inbox.register(OWNER, self._handle, unasked=(Discord_Inbox.TEXT,))
 
     # ── waking, staying awake, going back to sleep ──
 
@@ -363,9 +383,13 @@ class AlarmBot:
         now = now or datetime.now()
         self.stay_awake(now)
         alarm = Alarm_Times.load()
+        self._close_discord_early(alarm, now)
         if (alarm.check is None and alarm.check_on(now.date()) is None) or not self._on_duty(now):
             return
-        if not self._due_to_read(alarm, now) or not Discord_Inbox.read(now):
+        if not self._due_to_read(alarm, now):
+            return
+        self._expect_photo(alarm, now)
+        if not Discord_Inbox.read(now):
             return
         self._read_at = now
         self._wake_up_call(Alarm_Times.load(), now)
@@ -374,10 +398,14 @@ class AlarmBot:
 
     def _handle(self, m, question, now):
         """(handled, the answer or None) for one of your messages that Discord_Inbox gave the alarm: it answers one of
-        its questions (`question`), or none at all (None). A photo is always taken as the photo and a time as
-        tomorrow's time: the alarm's two questions are never open at once (evening / morning)."""
+        its questions (`question`), or, for text, none at all (None: a time sent unasked). A photo is the morning's
+        photo (only a Reply or the photo request brings one here) and a time tomorrow's time."""
         alarm = Alarm_Times.load()
         if m["attachments"]:
+            if question is None:
+                return True, None
+            if question["kind"] != Discord_Inbox.PHOTO:
+                return True, "That's a photo, but I asked for a time. Answer like **7:30 AM**."
             return self._photo(alarm, m)
         if alarm.check is None or (alarm.on_since is not None and m["sent_at"] < alarm.on_since):
             return True, None
@@ -425,11 +453,11 @@ class AlarmBot:
         return f"photo check {check['label']}" if check else "your alarm's photo check"
 
     def _photo(self, alarm, m):
+        """The morning's photo: for the check that's the alarm's on the day it was sent (Discord's time)."""
         sent = m["sent_at"]
         window = alarm.window_on(sent.date())
-        if (window is None or not window[0] - _minutes(EARLY_PHOTO_MINUTES) <= sent
-                < window[1] + _minutes(LATE_PHOTO_MINUTES)):
-            return True, None  # a photo at some other time isn't for the alarm
+        if window is None:
+            return True, "There's no wake-up alarm that day, so I didn't do anything with this photo."
         answers = []
         for attachment in m["attachments"]:
             data, why, retry = b"", "", False
@@ -441,8 +469,8 @@ class AlarmBot:
                     return False, None
                 answers.append(f"I couldn't download that photo ({why}). Send it again.")
                 continue
-            status, message = Photo_Checks.submit_alarm_photo(alarm.check_on(sent.date()), data, sent,
-                                                              attachment["id"], self.check_fn)
+            status, message = Photo_Checks.submit_discord_photo(alarm.check_on(sent.date()), data, sent,
+                                                                attachment["id"], self.check_fn)
             if message and message not in answers:
                 answers.append(message)
             if status in (Photo_Checks.APPROVED, Photo_Checks.PENDING):  # in, in time: the question's answered
@@ -451,9 +479,21 @@ class AlarmBot:
                 break
         return True, "\n\n".join(answers) or None
 
-    def tell(self, text):
-        """A message to you that isn't an answer (a photo Claude checked later)."""
-        Discord_Inbox.say(text)
+    def _expect_photo(self, alarm, now):
+        """Declare the photo requests of yesterday's and today's alarms (before reading, so a photo sent before the bot
+        asked, or while this PC slept, still finds its request)."""
+        for day in (now.date() - timedelta(days=1), now.date()):
+            window = alarm.window_on(day)
+            if window is not None:
+                Discord_Inbox.expect(OWNER, _key(PHOTO_Q, day), _photo_label(day, now), window[0] -
+                                     _minutes(EARLY_PHOTO_MINUTES), _photo_until(window), now)
+
+    def _close_discord_early(self, alarm, now):
+        """Just before the alarm: close Discord here, on the lead machine or not (either one can keep the phone
+        silent), so Discord has noticed by the time the DM goes out."""
+        window = alarm.window_on(now.date())
+        if window is not None and window[0] - _minutes(ALARM_CLOSE_DISCORD_MINUTES_BEFORE) <= now < window[0]:
+            self.close_discord()
 
     def _wake_up_call(self, alarm, now):
         """At the alarm: a DM asking for the photo, once a morning, unless one is in already."""
@@ -471,7 +511,10 @@ class AlarmBot:
                 return
         text = (f"Good morning! It's your {Photo_Checks.clock(window[0])} alarm: send me the photo for "
                 f"{self._check_label(alarm, today)} by **{Photo_Checks.clock(window[1])}**.")
-        if Discord_Inbox.ask(OWNER, _key(PHOTO_Q, today), "the photo for this morning's alarm", text, window[1], now):
+        if self.close_discord():  # opened again, or the PC woke up late
+            time.sleep(ALARM_DISCORD_CLOSED_WAIT_SECONDS)
+        if Discord_Inbox.ask(OWNER, _key(PHOTO_Q, today), _photo_label(today, now), text, _photo_until(window), now,
+                             kind=Discord_Inbox.PHOTO):
             state["woke_you"] = today.isoformat()
             Alarm_Times.save_state(state)
             log("wake-up alarm: asked you for the photo")
@@ -547,7 +590,8 @@ def rules_text():
             f"set yet; once it's set, only here can change it. From {ALARM_ASK_HOUR % 12}:00 PM the bot DMs you a "
             f"reminder of it if you set it today, else it asks you to set it until you do. Not set by midnight: the "
             f"last alarm time stays. A time set after midnight is for the next day, never that morning. At the alarm, "
-            f"the bot DMs you for the photo. If the bot has more than one question waiting for you (say, Claude's joke "
+            f"the bot DMs you for the photo; Discord is closed on this computer just before that, so your phone makes a "
+            f"sound. If the bot has more than one question waiting for you (say, Claude's joke "
             f"before the friend's report), answer with Discord's Reply on the question you mean.\n\n"
             f"If it's asleep, the PC wakes itself just before the alarm, at {ALARM_ASK_HOUR % 12}:00 PM to ask or "
             f"remind, and at {last_check} if you haven't set it, then goes back to sleep. Don't shut it down at "

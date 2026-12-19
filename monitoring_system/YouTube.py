@@ -1,20 +1,20 @@
 import os
 import threading
 import time
-from datetime import datetime, time as dtime
+from datetime import datetime
 from urllib.parse import urlparse
 
 import Sync
 from App_Log import log
 from Config import (
     DATA_DIR,
-    FREE_TIME_FROM_HOUR,
     WORK_ALLOW_LIST_PATH,
     YOUTUBE_MORNING_MINUTES,
     YOUTUBE_NOT_COUNTED_HOSTS,
     YOUTUBE_TIME_SAVE_SECONDS,
     YOUTUBE_WARNING_MINUTES,
 )
+from Free_Time import clock, cutoff, cutoff_rule
 from Tracker import is_browser
 from Work_Allow_List import load_allow_list, youtube_ids
 from Work_Mode import TIME_COLUMNS, _append_csv, logged_seconds_by_day, split_at_midnight
@@ -22,12 +22,12 @@ from Work_Mode import TIME_COLUMNS, _append_csv, logged_seconds_by_day, split_at
 '''
 YouTube before the freedom cutoff (v1.8). Not a violation: YouTube is simply blocked, like games.
 
-Outside work mode, before Config.FREE_TIME_FROM_HOUR (2 PM), YOUTUBE_MORNING_MINUTES (30) of YouTube a day, both
-machines together (enough for one video). YOUTUBE_WARNING_MINUTES (2) before it's used up a popup says so; once
-it's used up, YouTube is blocked until 2 PM: the tracker answers the extension's reports with blocked / "youtube"
+Outside work mode, before the day's freedom cutoff (Free_Time.py: 2 PM, 5 AM on Saturdays),
+YOUTUBE_MORNING_MINUTES (30) of YouTube a day, both machines together (enough for one video). YOUTUBE_WARNING_MINUTES (2) before it's used up a popup says so; once
+it's used up, YouTube is blocked until the cutoff: the tracker answers the extension's reports with blocked / "youtube"
 (url_block_reason, chained after work mode's in Computer_Tracker), and the extension sends the tab to its blocked
 page. That happens on the next report: a navigation, a tab switch, or the 30-second heartbeat, so a video that's
-playing when the time runs out is stopped within about 30 seconds. After 2 PM YouTube is unlimited again.
+playing when the time runs out is stopped within about 30 seconds. After the cutoff YouTube is unlimited again.
 
 What counts: the browser in front with YouTube in its active tab (youtube.com and its subdomains, youtu.be),
 except YOUTUBE_NOT_COUNTED_HOSTS (music.youtube.com) and the videos and playlists on the work mode allow list
@@ -56,17 +56,9 @@ _allow = {"mtime": None, "checked": None, "list": None}
 _allow_lock = threading.Lock()
 
 
-def clock(moment):
-    return f"{moment.hour % 12 or 12}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
-
-
-def cutoff(day):
-    """The freedom cutoff on `day`: YouTube is limited before it."""
-    return datetime.combine(day, dtime(FREE_TIME_FROM_HOUR))
-
-
-def cutoff_label():
-    return clock(cutoff(datetime.now().date()))
+def cutoff_label(now):
+    """Today's freedom cutoff ("2:00 PM"): YouTube is limited before it."""
+    return clock(cutoff(now.date()))
 
 
 def limited(now):
@@ -116,12 +108,13 @@ def seconds_today(now, live=None):
     return logged_seconds_by_day(Sync.YOUTUBE_TIME, LOCAL_TIME_PATH, _time_cache, live).get(now.date(), 0.0)
 
 
-def block_text():
+def block_text(now):
     """(title, detail) for the extension's blocked page."""
-    return (f"No more YouTube until {cutoff_label()}",
-            f"Your {YOUTUBE_MORNING_MINUTES} minutes of YouTube before {cutoff_label()} are used up for today. "
+    until = cutoff_label(now)
+    return (f"No more YouTube until {until}",
+            f"Your {YOUTUBE_MORNING_MINUTES} minutes of YouTube before {until} are used up for today. "
             f"Videos and playlists on your allow list still work, and so does YouTube Music. YouTube is back at "
-            f"{cutoff_label()}.")
+            f"{until}.")
 
 
 def status(now=None):
@@ -134,8 +127,8 @@ def status(now=None):
 
 
 def rules_text():
-    return (f"YouTube: {YOUTUBE_MORNING_MINUTES} minutes a day before {cutoff_label()} outside work mode (both "
-            f"computers together), then it's blocked until {cutoff_label()}. Videos and playlists on your work mode "
+    return (f"YouTube: {YOUTUBE_MORNING_MINUTES} minutes a day before {cutoff_rule()} outside work mode "
+            f"(both computers together), then it's blocked until then. Videos and playlists on your work mode "
             f"allow list and YouTube Music don't count. Not a rule for your friend.")
 
 
@@ -201,16 +194,16 @@ class YouTubeGuard:
         self._warnings(now, used)
 
     def _warnings(self, now, used):
-        day = now.date().isoformat()
+        day, until = now.date().isoformat(), cutoff_label(now)
         if used >= LIMIT_SECONDS:
             key, title = f"used-{day}", "YouTube is used up"
-            text = (f"Your {YOUTUBE_MORNING_MINUTES} minutes of YouTube before {cutoff_label()} are used up. YouTube "
-                    f"will be blocked in this browser within 30 seconds, until {cutoff_label()}.")
+            text = (f"Your {YOUTUBE_MORNING_MINUTES} minutes of YouTube before {until} are used up. YouTube "
+                    f"will be blocked in this browser within 30 seconds, until {until}.")
         elif used >= WARN_SECONDS:
             left = max(1, round((LIMIT_SECONDS - used) / 60))
             key, title = f"warn-{day}", "YouTube"
-            text = (f"{left} minute{'s' if left != 1 else ''} of YouTube left before {cutoff_label()}. Then YouTube "
-                    f"is blocked until {cutoff_label()} (your allow list's videos and playlists still work).")
+            text = (f"{left} minute{'s' if left != 1 else ''} of YouTube left before {until}. Then YouTube "
+                    f"is blocked until {until} (your allow list's videos and playlists still work).")
         else:
             return
         if key in self._warned:
@@ -229,4 +222,4 @@ class YouTubeGuard:
             live = self._live(now)
         if seconds_today(now, live) < LIMIT_SECONDS:
             return None
-        return (BLOCK_REASON,) + block_text()
+        return (BLOCK_REASON,) + block_text(now)

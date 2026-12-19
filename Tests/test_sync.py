@@ -366,25 +366,26 @@ def test_subgoals():
     check("the next subgoal set on the PC is number 2", r["next"] == 2 and r["done_after"] == [1], r)
     r = w.run("pc", """
         import Long_Term_Goals
-        try:
-            Long_Term_Goals.check_off(1, datetime(2026, 12, 8, 10)); refused = False
-        except ValueError:
-            refused = True
-        message = Long_Term_Goals.check_off(2, datetime(2026, 12, 8, 10))
-        out(refused=refused, message=message)
+        proof = os.path.join(os.environ["ACTIVITY_TRACKER_DATA_DIR"], "proof.png")
+        open(proof, "wb").write(b"image")
+        rejected, _ = Long_Term_Goals.submit_proof(proof, datetime(2026, 12, 8, 9), check=lambda *a: Verdict(False))
+        still = Long_Term_Goals.load_goal()["current"]
+        ok, message = Long_Term_Goals.submit_proof(proof, datetime(2026, 12, 8, 10), check=lambda *a: Verdict(True))
+        out(rejected=rejected, still=still and still["number"], ok=ok, message=message)
     """)
-    check("only the current subgoal can be checked off", r["refused"] and "Subgoal 2 is done" in r["message"], r)
+    check("an image Claude rejects doesn't finish the subgoal", not r["rejected"] and r["still"] == 2, r)
+    check("one it accepts does", r["ok"] and "Subgoal 2 is done" in r["message"], r)
     r = w.run("laptop", """
         import Long_Term_Goals
         goal = Long_Term_Goals.load_goal()
         last = goal["done"][-1]
-        out(current=goal["current"], done=[s["number"] for s in goal["done"]], image=last["proof_image"],
-            reason=last["proof_reason"], at=last["completed_at"].isoformat(),
+        out(current=goal["current"], done=[s["number"] for s in goal["done"]],
+            image=os.path.exists(Long_Term_Goals.proof_image_path(last)), at=last["completed_at"].isoformat(),
             next=Long_Term_Goals.next_subgoal_deadline(goal).isoformat())
     """)
-    check("the laptop sees the subgoal checked off on the PC, with no image", r["current"] is None and r["done"] == [1, 2]
-          and r["image"] is None and r["reason"] == "Checked off by hand, no image.", r)
-    check("checking it off starts the 24 hours for the next one", r["at"] == "2026-12-08T10:00:00"
+    check("the laptop sees the subgoal done on the PC, and its image", r["current"] is None and r["done"] == [1, 2]
+          and r["image"], r)
+    check("that starts the 24 hours for the next one", r["at"] == "2026-12-08T10:00:00"
           and r["next"] == "2026-12-09T10:00:00", r)
 
 

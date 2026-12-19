@@ -1,7 +1,6 @@
 import json
 import time
 from collections import namedtuple
-from datetime import datetime, timedelta
 
 import Photos
 from App_Log import log
@@ -121,12 +120,11 @@ GOAL_PROOF_SCHEMA = {
     "type": "object",
     "properties": {
         "passed": {"type": "boolean"},
-        "proof_date": {"type": "string"},  # MM-DD-YYYY, or "" if the image shows no date
         "name_match": {"type": "boolean"},
         "confidence": {"type": "string", "enum": ["high", "low"]},
         "reason": {"type": "string"},
     },
-    "required": ["passed", "proof_date", "name_match", "confidence", "reason"],
+    "required": ["passed", "name_match", "confidence", "reason"],
     "additionalProperties": False,
 }
 
@@ -250,15 +248,14 @@ def review_prompt(check_name, check_prompt):
     return Verdict(fields["acceptable"] is True, fields["reason"].strip(), fields)
 
 
-def check_subgoal_proof(path, prompt, subgoal_name, start_date, today):
+def check_subgoal_proof(path, prompt, subgoal_name):
     """Verdict(approved, reason, fields): approved when Claude finds the image proves the subgoal is done, it's
-    about this subgoal (by name), Claude is sure, and the image isn't dated before the subgoal was set (or after
-    today). `prompt` is the secret system prompt from the goals secrets file (Long_Term_Goals.load_proof_prompt)."""
+    about this subgoal (by name), and Claude is sure. No date check: the proof is a screenshot, which shows none.
+    `prompt` is the secret system prompt from the goals secrets file (Long_Term_Goals.load_proof_prompt)."""
     if not prompt or not prompt.strip():
         raise VisionError("The prompt for checking subgoal proof is missing (ai_prompt_goal_proof in the goals "
                           "secrets file).")
-    fields = _ask(prompt, path, f"Subgoal name: {subgoal_name}\nToday's date: {today.isoformat()}",
-                  GOAL_PROOF_SCHEMA)
+    fields = _ask(prompt, path, f"Subgoal name: {subgoal_name}", GOAL_PROOF_SCHEMA)
     reason = fields["reason"].strip()
     if fields["passed"] is not True:
         return Verdict(False, f"Not accepted: Claude didn't find that this image proves the subgoal is done. {reason}",
@@ -267,24 +264,5 @@ def check_subgoal_proof(path, prompt, subgoal_name, start_date, today):
         return Verdict(False, f"Not accepted: the image is about something other than this subgoal. {reason}", fields)
     if fields["confidence"] != "high":
         return Verdict(False, f"Not accepted: Claude wasn't sure. {reason} Try a clearer image.", fields)
-    proof_day = _parse_proof_date(fields["proof_date"])
-    if proof_day is not None and proof_day < start_date - timedelta(days=1):
-        return Verdict(False, f"Not accepted: the image is dated {proof_day:%m-%d-%Y}, before this subgoal was set.",
-                       fields)
-    if proof_day is not None and proof_day > today + timedelta(days=1):
-        return Verdict(False, f"Not accepted: the image's date ({proof_day:%m-%d-%Y}) is in the future.", fields)
     return Verdict(True, reason, fields)
 
-
-def _parse_proof_date(text):
-    """The proof_date Claude read off the image (MM-DD-YYYY, as the prompt asks; MM/DD/YYYY and YYYY-MM-DD also
-    accepted) as a date, or None if it's empty or unreadable (then the date checks are skipped)."""
-    text = (text or "").strip()
-    for fmt in ("%m-%d-%Y", "%m/%d/%Y", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).date()
-        except ValueError:
-            pass
-    if text:
-        log("Claude check: proof_date wasn't a readable date; date checks skipped")
-    return None

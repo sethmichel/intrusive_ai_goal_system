@@ -130,7 +130,7 @@ def main():
     print(f"Tracking started. Extension server on {SERVER_HOST}:{port}")
 
     work.startup(datetime.now())  # resumes a work mode session the last run left on
-    games = _games = GameGuard(ui)  # v1.7: game time limits + games blocked until 2 PM (Games.py)
+    games = _games = GameGuard(ui)  # v1.7: game time limits + the hours games are blocked (Games.py)
     accountability = Accountability(ui, work)
     Run_Guard.start()  # how did the last run end? (may record a violation) + this run's heartbeat
     accountability.flush_popups()
@@ -160,7 +160,7 @@ def main():
                 text = (f"Not allowed in work mode: {info.process_name}", WORK_MODE_BLOCK_DETAIL)
                 games.police(None, now)
             elif (game_text := games.police(info, now)) is not None:
-                text = game_text  # a game, blocked (before 2 PM, or a limit reached)
+                text = game_text  # a game, blocked (a blocked hour, or a limit reached)
             else:
                 work.observe_app(info)
         else:

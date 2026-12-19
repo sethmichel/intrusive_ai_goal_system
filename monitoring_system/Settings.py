@@ -12,7 +12,7 @@ File, in this machine's sync folder (Sync.SETTINGS), or data/settings.json when 
   {"<name>": {"value": ..., "updated_at": "<iso time>"}}
 Each machine writes only its own copy; reading takes, per name, the value changed most recently on any machine.
 
-Names in use: none right now (v1.7's treadmill_enabled went with the treadmill trial in v1.8; an old copy of it
+Names in use: sleep_rules_from (v2.0, Sleep.py: the day the sleep rules first ran). (v1.7's treadmill_enabled went with the treadmill trial in v1.8; an old copy of it
 in the file is just ignored).
 '''
 

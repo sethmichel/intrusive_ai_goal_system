@@ -9,7 +9,7 @@ from Work_Goals import day_label, format_hm, hour_label, week_start
 from Work_Mode import worked_seconds_by_day
 
 '''
-v1.8 home screen (gui/app.py's HomeScreen): a checklist of everything the rules still want this week and next
+v1.8 home screen (gui/home_screen.py's HomeScreen): a checklist of everything the rules still want this week and next
 (calendar weeks, Sunday to Saturday), and what's already done. The user can't tick anything off: every item comes
 from the same functions the judges behind the friend's 9 AM report use (Work_Goals.day_result and the 5-hour-day
 rule, Photo_Checks.periods / status / period_result, Long_Term_Goals.next_subgoal_deadline), on the merged view of

@@ -39,6 +39,7 @@ import AI_Addition  # noqa: E402
 import Alarm  # noqa: E402
 import Alarm_Times  # noqa: E402
 import Claude_Vision  # noqa: E402
+import Discord_App  # noqa: E402
 import Discord_Inbox  # noqa: E402
 import Discord_Notifier  # noqa: E402
 import Home_Checklist  # noqa: E402
@@ -175,13 +176,20 @@ def claude_down(path, name, prompt):
 
 
 discord, wake, idle = FakeDiscord(), FakeWake(), [99999]
+closes = []  # (when Discord's app was told to close, how many messages there were by then)
+Alarm.ALARM_DISCORD_CLOSED_WAIT_SECONDS = 0
+
+
+def close_discord():
+    closes.append((discord.now, len(discord.messages)))
+    return False
 
 
 Discord_Inbox.discord = discord
 
 
 def make_bot():
-    return Alarm.AlarmBot(wake, lambda: idle[0], verdict(True), wakes=True)
+    return Alarm.AlarmBot(wake, lambda: idle[0], verdict(True), wakes=True, close_discord=close_discord)
 
 
 bot = make_bot()
@@ -231,7 +239,7 @@ Alarm.turn_on(main_id, "7:00 am", t(1, 20))
 c = PC.find_check(main_id)
 check("its due time is wiped", c["due_time"] is None)
 check("...but today still has it", PC.deadline(c, date(2026, 12, 1), date(2026, 12, 1)) == t(1, 16))
-check("tomorrow's deadline is 10 minutes after the alarm", PC.deadline(c, date(2026, 12, 2), date(2026, 12, 2)) == t(2, 7, 10))
+check("tomorrow's deadline is 15 minutes after the alarm", PC.deadline(c, date(2026, 12, 2), date(2026, 12, 2)) == t(2, 7, 15))
 check("wiping the due time isn't a violation", not PC.change_violations(c))
 check("not deletable while linked (even in beta)", not PC.can_delete(c, t(1, 21))[0]
       and refused(lambda: PC.delete_check(main_id, t(1, 21))))
@@ -252,20 +260,25 @@ check("the PC wakes 3 minutes before the alarm", wake.armed == t(2, 6, 57), wake
 bot.on_resume(t(2, 6, 57, 4))
 check("awake: held", wake.held)
 tick(t(2, 6, 57, 5))
+check("Discord isn't closed yet, nor for the evening reminder", closes == [], closes)
 check("not put to sleep during the alarm", not bot.back_to_sleep(t(2, 7, 1)))
 
 print("the photo")
 discord.user_sends(t(2, 6, 58))
 said = tick(t(2, 6, 58, 30))
 check("too early: told so", len(said) == 1 and "Too early" in said[0], said)
+check("Discord is closed 2 minutes before the alarm", [c[0] for c in closes] == [t(2, 6, 58, 30)], closes)
+before = len(discord.messages)
 said = tick(t(2, 7, 0, 10))
-check("at the alarm: a DM asking for the photo", len(said) == 1 and "Good morning" in said[0] and "7:10 AM" in said[0]
+check("...and again before the DM, which goes out even if it didn't close", closes[1:] == [(t(2, 7, 0, 10), before)], closes)
+check("at the alarm: a DM asking for the photo", len(said) == 1 and "Good morning" in said[0] and "7:15 AM" in said[0]
       and "Example" not in said[0], said)
 check("only once", tick(t(2, 7, 1)) == [])
+check("Discord can be opened again after it", len(closes) == 2, closes)
 bot.check_fn = verdict(False)
 discord.user_sends(t(2, 7, 2))
 said = tick(t(2, 7, 2, 30))
-check("rejected: says why and until when", len(said) == 1 and "too dark" in said[0] and "7:10 AM" in said[0], said)
+check("rejected: says why and until when", len(said) == 1 and "too dark" in said[0] and "7:15 AM" in said[0], said)
 check("the name isn't in the DM", "Example" not in said[0])
 bot.check_fn = verdict(True)
 same = jpeg()
@@ -275,16 +288,16 @@ check("another one approved", len(said) == 1 and "Approved" in said[0], said)
 check("Claude's answer isn't repeated", tick(t(2, 7, 6)) == [])
 st = PC.status(PC.find_check(main_id), t(2, 7, 20))
 check("after it, the next period is tomorrow's", st["first"] == date(2026, 12, 3))
-tick(t(2, 7, 11))
+tick(t(2, 7, 16))
 check("held until 2 minutes after", wake.held)
-tick(t(2, 7, 12))
+tick(t(2, 7, 17))
 check("then let go", not wake.held)
 wake.other = {"friend report"}
-check("no sleep while something else needs the PC", not bot.back_to_sleep(t(2, 7, 12, 5)))
+check("no sleep while something else needs the PC", not bot.back_to_sleep(t(2, 7, 17, 5)))
 wake.other = set()
-check("then put back to sleep", bot.back_to_sleep(t(2, 7, 12, 6)) and wake.slept == 1)
+check("then put back to sleep", bot.back_to_sleep(t(2, 7, 17, 6)) and wake.slept == 1)
 check("the next wake-up is 7 PM", wake.armed == t(2, 19), wake.armed)
-check("only once", not bot.back_to_sleep(t(2, 7, 13)))
+check("only once", not bot.back_to_sleep(t(2, 7, 18)))
 tick(t(2, 9))
 check("no violation", missed(main_id, 2) is None)
 
@@ -351,11 +364,11 @@ check("...and that gets its own reminder", bot._evening_due(Alarm_Times.load(), 
 Alarm.set_alarm_time("9:30 am", t(4, 1, 1))
 
 print("missing it")
-tick(t(4, 6, 41))
-discord.user_sends(t(4, 6, 41))
-said = tick(t(4, 6, 41, 30))
-check("too late: told so", len(said) == 1 and "Too late" in said[0], said)
 tick(t(4, 6, 46))
+discord.user_sends(t(4, 6, 46))
+said = tick(t(4, 6, 46, 30))
+check("too late: told so", len(said) == 1 and "Too late" in said[0], said)
+tick(t(4, 6, 51))
 v = missed(main_id, 4)
 check("a violation, in beta too", v is not None)
 check("in that morning's report", v and v["due_at"] == "2026-12-04T09:00:00", v)
@@ -388,14 +401,14 @@ tick(t(6, 9, 50))
 check("a waiting photo blocks judging", missed(main_id, 6) is None)
 n = len(discord.messages)
 discord.now = t(6, 10, 10)
-PC.retry_pending(t(6, 10, 10), verdict(True), tell_discord=bot.tell)
+PC.retry_pending(t(6, 10, 10), verdict(True), tell_discord=Discord_Inbox.say)
 said = discord.bot_said(n)
 check("the later answer comes by DM", len(said) == 1 and "approved" in said[0] and "Example" not in said[0], said)
 check("and it's done", PC.period_result(PC.find_check(main_id), date(2026, 12, 6), date(2026, 12, 6), DAILY,
                                         PC.submissions())["done"])
 bot.check_fn = verdict(True)
 said = tick(t(7, 9, 30, 30))
-check("the alarm DM", len(said) == 1 and "Good morning" in said[0] and "9:40 AM" in said[0], said)
+check("the alarm DM", len(said) == 1 and "Good morning" in said[0] and "9:45 AM" in said[0], said)
 discord.user_sends(t(7, 9, 31), same)
 said = tick(t(7, 9, 32))
 check("a photo used before is refused", len(said) == 1 and "already sent" in said[0], said)
@@ -432,22 +445,42 @@ check("the alarm DM is a second question", len(said) == 1 and "Good morning" in 
 wake_up_call = discord.last_bot_message("Good morning")
 discord.user_says(t(11, 9, 31), "no")
 said = tick(t(11, 9, 31, 30))
-check("two open and no Reply: nobody takes it, the bot says to use Reply", len(said) == 1 and "2 questions" in said[0]
-      and "Reply" in said[0] and AI_Addition._load()["2026-12-11"]["decision"] == "yes", said)
-check("...and lists them, without the check's name", "this morning's alarm" in said[0] and "joke" in said[0]
-      and "Example" not in said[0], said)
-check("said once", tick(t(11, 9, 32)) == [])
+check("text goes to the only text question, even with the alarm's photo request open", said == ["OK, not adding it."]
+      and AI_Addition._load()["2026-12-11"]["decision"] == "no", said)
+got_photo = []
+Discord_Inbox.register("test_photo", lambda m, q, now: (got_photo.append(q and q["key"]) or True, "Example got it"))
+Discord_Inbox.expect("test_photo", "p", "the photo for a test feature", t(11, 9), t(11, 10), t(11, 9, 32))
 discord.user_sends(t(11, 9, 32, 30))
 said = tick(t(11, 9, 33))
-check("a photo without Reply isn't taken either", len(said) == 1 and "2 questions" in said[0]
-      and not PC.period_result(PC.find_check(other), date(2026, 12, 11), date(2026, 12, 11), DAILY,
-                               PC.submissions())["done"], said)
+
+
+def alarm_done():
+    return PC.period_result(PC.find_check(main_id), date(2026, 12, 11), date(2026, 12, 11), DAILY,
+                            PC.submissions())["done"]
+
+
+check("two photo requests and no Reply: nobody takes it, the bot says to use Reply", len(said) == 2
+      and "2 photos" in said[0] and "Reply" in said[0] and not got_photo and not alarm_done(), said)
+check("...and lists them, without the check's name", "this morning's alarm" in said[0] and "test feature" in said[0]
+      and "Example" not in said[0], said)
+check("...and the request that had no message yet gets one to Reply to", "test feature" in said[1]
+      and "Reply to this" in said[1], said)
+check("said once", tick(t(11, 9, 33, 10)) == [])
+discord.user_sends(t(11, 9, 33, 20), answers=discord.last_bot_message("Reply to this"))
+said = tick(t(11, 9, 33, 25))
+check("a photo as a Reply to it goes to that feature", said == ["Example got it"] and got_photo == ["p"]
+      and not alarm_done(), said)
 discord.user_sends(t(11, 9, 33, 30), answers=wake_up_call)
 said = tick(t(11, 9, 34))
-check("a photo as a Reply to the alarm DM counts", len(said) == 1 and "Approved" in said[0], said)
+check("a photo as a Reply to the alarm DM counts", len(said) == 1 and "Approved" in said[0] and alarm_done(), said)
+Discord_Inbox.close("test_photo", "p", t(11, 9, 34))
+discord.user_sends(t(11, 9, 34, 30))
+said = tick(t(11, 9, 35))
+check("no photo request open: a photo isn't taken, and the bot says so", len(said) == 1
+      and "not waiting for a photo" in said[0] and got_photo == ["p"], said)
 discord.user_says(t(11, 9, 35), "no")
 said = tick(t(11, 9, 35, 30))
-check("the photo's in: the joke is the only question again", said == ["OK, not adding it."]
+check("the joke is still the only text question", said == ["OK, not adding it."]
       and AI_Addition._load()["2026-12-11"]["decision"] == "no", said)
 answer = discord.last_bot_message("OK, not adding it.")
 discord.user_says(t(11, 9, 36), "yes", answers=answer)
@@ -530,9 +563,9 @@ slept = wake.slept
 bot.on_resume(t(15, 8, 15, 24))  # the firmware woke it 3m24s late, as on the real PC on 12/15
 check("a late wake-up is still held", wake.held)
 tick(t(15, 8, 15, 30))
-tick(t(15, 8, 28))
+tick(t(15, 8, 33))
 check("let go after the photo's time", not wake.held)
-check("...and put back to sleep, late wake-up or not", bot.back_to_sleep(t(15, 8, 28, 5)) and wake.slept == slept + 1)
+check("...and put back to sleep, late wake-up or not", bot.back_to_sleep(t(15, 8, 33, 5)) and wake.slept == slept + 1)
 bot.on_resume(t(15, 8, 47, 3))  # the friend report's scheduled task woke it
 wake.other = {"friend report"}
 tick(t(15, 8, 50))
@@ -585,6 +618,34 @@ alarm = Alarm_Times.load()
 check("no alarm from the next day on", alarm.window_on(date(2027, 1, 2)) is None
       and alarm.window_on(date(2027, 1, 1)) is not None)
 check("and no wake-ups", bot.next_wake(alarm, datetime(2027, 1, 1, 21)) is None)
+
+print("closing Discord's app (no real process is touched)")
+
+
+class FakeTaskkill:
+    def __init__(self, open_, works=True, error=None):
+        self.open, self.works, self.error, self.ran = open_, works, error, []
+
+    def run(self, args, **kwargs):
+        self.ran.append(args)
+        if self.error:
+            raise self.error
+        self.open = self.open and not self.works
+
+
+def closing(fake):
+    Discord_App.subprocess = fake
+    Discord_App.running_process_names = lambda: {"Discord.exe", "example.exe"} if fake.open else {"example.exe"}
+    return Discord_App.close()
+
+
+Discord_App.GONE_WITHIN_SECONDS = 0
+fake = FakeTaskkill(False)
+check("not open: nothing is run", closing(fake) is False and fake.ran == [])
+fake = FakeTaskkill(True)
+check("open: closed, only Discord", closing(fake) is True and fake.ran == [["taskkill", "/F", "/IM", "discord.exe"]], fake.ran)
+check("won't close: no error", closing(FakeTaskkill(True, works=False)) is False)
+check("taskkill fails: no error", closing(FakeTaskkill(True, error=OSError("x"))) is False)
 
 print("Discord's ids and timestamps, the real timer")
 check("an id made for a time gives that time back",

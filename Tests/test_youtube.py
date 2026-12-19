@@ -133,6 +133,11 @@ check("watching across 2 PM: only the time before it counts", 110 <= used <= 125
 before = YouTube.seconds_today(tue)
 watch(guard, BROWSER, VIDEO, datetime(2026, 12, 8, 15, 0), 5)
 check("after 2 PM: nothing counts", YouTube.seconds_today(tue) == before)
+sat = datetime(2026, 12, 12, 9, 0)
+watch(guard, BROWSER, VIDEO, sat, YOUTUBE_MORNING_MINUTES + 5)
+check("Saturday (free from 5 AM): nothing counts, never blocked", YouTube.seconds_today(sat) == 0
+      and guard.url_block_reason(VIDEO, "nav", sat + timedelta(hours=1)) is None, YouTube.seconds_today(sat))
+check("...but limited before 5 AM", YouTube.limited(sat.replace(hour=4)))
 
 print("the other machine's time counts")
 other = os.path.join(SCRATCH, "data", "youtube", "other.csv")

@@ -62,6 +62,8 @@ WORK_MODE_DIR = os.path.join(DATA_DIR, "work_mode")
 ACCOUNTABILITY_DIR = os.path.join(DATA_DIR, "accountability")
 # photo checks with sync off, and (always, never synced) photos waiting for Claude (Photo_Checks.py, v1.8)
 PHOTO_CHECK_DIR = os.path.join(DATA_DIR, "photo_checks")
+# Oura ring data and gym sessions with sync off, and (always, never synced) when the last import ran (Oura_Data.py)
+HEALTH_DIR = os.path.join(DATA_DIR, "health")
 # the one log file for the whole program (tray, tracker, GUI), at the repo root -- see App_Log.py
 LOG_PATH = (os.path.join(_DATA_OVERRIDE, "activity_tracker.log") if _DATA_OVERRIDE
             else os.path.join(REPO_DIR, "activity_tracker.log"))
@@ -88,6 +90,10 @@ DISCORD_INFO_PATH = os.path.join(SECRETS_DIR, "activity_tracker_discord_info_SEC
 GOALS_SECRETS_PATH = os.path.join(SECRETS_DIR, "activity_tracker_goals_SECRETS.json")
 # the Claude API key (just the key on one line), used to check photo checks' photos and subgoal proof (Claude_Vision.py)
 CLAUDE_API_KEY_PATH = os.path.join(SECRETS_DIR, "claude_api_key_SECRETS.txt")
+# Oura (Oura.py): the app's client_id / client_secret / redirect_uri, and the login tokens Oura.py saves itself.
+# The tokens are the PC's only: never copy that file to the laptop (each refresh token works once)
+OURA_APP_PATH = os.path.join(SECRETS_DIR, "Oura_SECRETS.json")
+OURA_TOKENS_PATH = os.path.join(SECRETS_DIR, "Oura_tokens_SECRETS.json")
 # where each machine's Google Drive folders are ({"<key>": "<folder>"}, more keys may be added), see Sync.py.
 # The Secrets folder isn't synced, so each machine needs its own copy
 SYNC_FILE_LOCATIONS_PATH = os.path.join(SECRETS_DIR, "file_locations.json")
@@ -192,9 +198,10 @@ FREE_PASS_COOLDOWN_WEEKS = 2  # one free day pass; after using it, it's back on 
 DAY_JUDGE_DELAY_SECONDS = 300  # a finished day is judged this long after midnight (work mode's midnight save first)
 
 # ── the freedom cutoff (v1.8) ──
-# Before this hour every day: games are blocked (Games.py), YouTube is limited (YouTube.py) and you're pushed to enter
-# work mode (Work_Push.py). Change it here only.
+# Before this hour: games are blocked (Games.py), YouTube is limited (YouTube.py) and you're pushed to enter work mode
+# (Work_Push.py). Change it here only; the code asks Free_Time.cutoff(day).
 FREE_TIME_FROM_HOUR = 14  # 2:00 PM
+FREE_TIME_FROM_HOUR_ON = {5: 5}  # weekdays with their own hour (Python's weekday(), 5 = Saturday): 5:00 AM (v2.0)
 
 # ── YouTube before the freedom cutoff (YouTube.py, v1.8): not a violation -- YouTube is simply blocked ──
 # Outside work mode only (work mode has its own rules). Both machines' time together. YouTube = youtube.com and its
@@ -220,13 +227,14 @@ WORK_PUSH_SKIP_LOGIN_MINUTES = 60  # a first login this close to FREE_TIME_FROM_
 # the sync folder; every app put in the "Games" category on the monitoring screen is added to it, and never taken
 # out again). Only the game in front counts. Times are both machines' together.
 GAMES_CATEGORY = "Games"  # the category in Categorizing_Items.json whose apps are added to the games list
-GAME_DAILY_LIMIT_HOURS = 2.5  # then blocked until midnight (and then the 2 PM rule)
-GAME_DAILY_WARN_HOURS = 2  # a popup at this much game time today...
+GAME_BLOCKED_FROM_HOUR = 23  # 11:00 PM: games are blocked from here until the next day's freedom cutoff (v2.0)
+GAME_DAILY_LIMIT_HOURS = 3.5  # then blocked for the rest of the day
+GAME_DAILY_WARN_HOURS = 3  # a popup at this much game time today...
 GAME_DAILY_WARN_EVERY_MINUTES = 10  # ...and again this often until the limit
 GAME_WEEKLY_LIMIT_HOURS = 20  # per week (Sun-Sat); then blocked until the week is over
 GAME_WEEKLY_WARN_HOURS = 15
 GAME_WEEKLY_WARN_EVERY_MINUTES = 30
-GAME_CUTOFF_WARNING_MINUTES = 5  # warning before any cut-off (a limit, or midnight's 2 PM block), to save the game
+GAME_CUTOFF_WARNING_MINUTES = 5  # warning before any cut-off (a limit, or GAME_BLOCKED_FROM_HOUR), to save the game
 GAME_CLOSE_BLOCKED = True  # a blocked game in front is closed (False: only the block overlay, like work mode)
 GAME_CLOSE_GRACE_SECONDS = 15  # a blocked game is asked to close, and force-closed after this long
 GAME_TIME_SAVE_SECONDS = 60  # game time still running is written to game_time.csv this often
@@ -262,9 +270,12 @@ PHOTO_CHECK_FUTURE_SLACK_MINUTES = 10  # a photo "taken" this far in the future 
 # ── wake-up alarm (Alarm.py, v1.8 step h): one "every day" photo check linked to a daily alarm time ──
 # The bot asks YOU (never the friend) on Discord for tomorrow's alarm; the linked check's photo has to be DMed to the
 # bot between the alarm and ALARM_PROOF_MINUTES after it. The tracker doesn't ring: your phone does that.
-ALARM_PROOF_MINUTES = 10  # time to send the photo after the alarm; later = a violation
+ALARM_PROOF_MINUTES = 15  # time to send the photo after the alarm; later = a violation
 ALARM_PROCESS_MINUTES = 2  # the PC stays awake this much longer, for the bot to finish
 ALARM_WAKE_MINUTES_BEFORE = 3  # the PC wakes itself this long before the alarm
+ALARM_CLOSE_DISCORD_MINUTES_BEFORE = 2  # Discord's app is closed on the computer this long before the alarm (while it's
+                                        # open there, the phone may get no sound or banner), so Discord notices in time
+ALARM_DISCORD_CLOSED_WAIT_SECONDS = 5  # still open at the alarm: closed then, and the DM waits this long
 ALARM_EARLIEST_HOUR = 4  # alarms are 4:00 AM or later (an alarm at 12:05 AM could be "proven" before going to bed)...
 ALARM_LATEST_HOUR = 10  # ...and before 10:00 AM
 ALARM_ASK_HOUR = 19  # at 7 PM the bot reminds you of tomorrow's alarm, or asks you to set it (waking the PC if asleep)...
@@ -277,6 +288,19 @@ ALARM_OPT_OUT_AFTER_MONTHS = 1  # it can be turned off this long after it was tu
 ALARM_GRACE_DAYS = 2  # its first mornings after being turned on: a missed one isn't a violation (time to check that
                       # Discord's notifications reach you)
 ALARM_JUDGE_ANYWAY_HOURS = 24  # a morning is judged even if Discord couldn't be read for this long after it
+
+# ── sleep and exercise (Oura_Data.py, Sleep.py, Exercise.py; v2.0): sleep has rules, exercise has none yet ──
+# Only the PC asks Oura: at the report's wake-up (REPORT_WAKE_MINUTES_BEFORE), and when the last import is this old
+OURA_IMPORT_EVERY_HOURS = 4
+OURA_IMPORT_DAYS = 14  # each import asks for this many days again (the ring can sync late, and you can edit in Oura's app)
+OURA_FIRST_IMPORT_DAYS = 90  # the first one ever
+OURA_OFFLINE_RETRY_SECONDS = 120  # Oura couldn't be reached: try again after this long...
+OURA_ERROR_RETRY_SECONDS = 1800  # ...or any other problem
+OURA_PROBLEM_PUSH_HOURS = 6  # failing for this long = a phone push (at once if you have to log in again), once a day
+BEDTIME_LATEST = (0, 15)  # going to bed after 12:15 AM is a violation
+SLEEP_MISSING_NIGHTS = 3  # this many nights in a row without data (last night never counts: it may not have synced yet)
+WORKOUT_MIN_MINUTES = 20  # shorter isn't a workout
+GYM_MAX_MINUTES = 300  # the most that can be typed for a gym session
 
 # ── long-term goals (Long_Term_Goals.py) ──
 SUBGOAL_MAX_DAYS = 4  # a subgoal's due date is at most this many days after the day it's set

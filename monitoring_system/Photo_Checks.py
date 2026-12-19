@@ -1,4 +1,3 @@
-import hashlib
 import os
 import re
 import shutil
@@ -7,6 +6,8 @@ from datetime import date, datetime, time as dtime, timedelta
 
 import Alarm_Times
 import Claude_Vision
+import Gym_Sessions
+import Photo_Proof
 import Photos
 import Sync
 import Violations
@@ -19,7 +20,6 @@ from Config import (
     PHOTO_CHECK_DELETE_AFTER_MONTHS,
     PHOTO_CHECK_DIR,
     PHOTO_CHECK_FREE_EDIT_HOURS,
-    PHOTO_CHECK_FUTURE_SLACK_MINUTES,
     PHOTO_CHECK_MAX_EVERY,
     PHOTO_CHECK_MIN_CONFIDENCE,
     PHOTO_CHECK_MONTH_MAX_TIMES,
@@ -75,15 +75,19 @@ A check:
 
 The wake-up alarm (step h; Alarm_Times.py has its data, Alarm.py the bot): one "every day" check can be linked to it.
 From the day after it's linked, that check's photo each day has to be sent between the alarm and ALARM_PROOF_MINUTES
-after it (alarm_window), by DM to the bot (submit_alarm_photo) or here like any other. Its own due time is wiped, and
-the alarm time changing from day to day is never a violation. A missed alarm counts even in beta, but not in the
-alarm's first ALARM_GRACE_DAYS mornings after it's turned on (Alarm_Times.grace_on). A DMed photo has
-no EXIF date to go by: Discord's own time for the message is when it was "taken" and sent. While it's linked (and for
+after it (alarm_window), by DM to the bot (Alarm.py asks for it) or here like any other. Its own due time is wiped,
+and the alarm time changing from day to day is never a violation. A missed alarm counts even in beta, but not in the
+alarm's first ALARM_GRACE_DAYS mornings after it's turned on (Alarm_Times.grace_on). While it's linked (and for
 the rest of the day it's unlinked), its schedule and due time can't be changed and it can't be deleted.
 
-Proof: a JPEG (Photos.open_jpeg) with its EXIF date, taken in the check's current period, after the check was
-made, on a day that doesn't already have an approved photo for this period, never sent before (any check: SHA-256
-of the file). Sending is only possible while the period is open, so a late photo never counts. Claude passes it
+Proof comes in two ways (Photo_Proof.py decides when each counts as taken), then the same rules (_submit):
+  - submit_photo: a file picked here, a JPEG with its EXIF date (that's when it was taken).
+  - submit_discord_photo: a photo DMed to the bot. Discord strips EXIF, so the message's time is when it was taken
+    (an old, never-sent photo from the camera roll passes: accepted). Today only the wake-up alarm asks for one; a
+    feature that asks for a photo through Discord_Inbox picks the check and hands the bytes here.
+The rules: taken in the check's current period, after the check was made, on a day that doesn't already have an
+approved photo for this period, never sent before (any check, either way in: SHA-256 of the file or the DM's bytes).
+Sending is only possible while the period is open, so a late photo never counts. Claude passes it
 (Claude_Vision.check_photo, passed + confidence >= PHOTO_CHECK_MIN_CONFIDENCE) or not. Proof photos aren't kept: a
 copy waits in data/photo_checks/pending/ (local, never synced) only while Claude can't be reached; that machine
 retries it every VISION_RETRY_SECONDS, and it counts as sent at the time it was sent. A period with a photo still
@@ -130,7 +134,7 @@ UNITS = (DAY, WEEK, MONTH)
 UNIT_WORDS = {DAY: ("day", "days"), WEEK: ("week", "weeks"), MONTH: ("month", "months")}
 CREATED, EDITED, DELETED = "created", "edited", "deleted"
 ALARM_LINKED = "alarm_linked"  # not stored here: Alarm_Times' "linked" events, put in order with the check's own
-DISCORD = "discord"  # a submission's "source" when it was DMed to the bot
+DISCORD = Photo_Proof.DISCORD  # a submission's "source" when it was DMed to the bot
 APPROVED, REJECTED, PENDING = "approved", "rejected", "pending"
 STATUS_RANK = {APPROVED: 3, REJECTED: 2, PENDING: 1}
 GOOD, BAD = "good_sample", "bad_sample"
@@ -139,10 +143,6 @@ SAMPLE_CLEANUP_AGE_SECONDS = 3600  # an unused example photo is deleted once it'
 PENDING_CLEANUP_AGE_SECONDS = 86400
 KEY_PREFIX = "photo-check-"
 PERIOD_KEY = re.compile(r"photo-check-([0-9a-f]{32})-(\d{4}-\d{2}-\d{2})-(\d{4}-\d{2}-\d{2})")
-
-NO_DATE_TEXT = ("This photo has no record of when it was taken (its EXIF date). Send the original photo from your "
-                "phone: screenshots, edited photos and copies saved from messaging apps lose that record.")
-
 
 def _iso(moment):
     return moment.isoformat(timespec="seconds")
@@ -868,10 +868,11 @@ def _update(entry_id, update):
 
 
 def used_hashes(checks=None, subs=None):
-    """Fingerprints that can't be sent: every photo sent before (any check, any machine) and every example photo."""
+    """Fingerprints that can't be sent: every photo sent before (any check, a gym session, any machine) and every
+    example photo."""
     checks = load_checks(include_deleted=True) if checks is None else checks
     subs = submissions() if subs is None else subs
-    used = {s["hash"] for s in subs if s.get("hash")}
+    used = {s["hash"] for s in subs if s.get("hash")} | Gym_Sessions.hashes()
     for c in checks:
         used |= c["sample_hashes"]
     return used
@@ -895,79 +896,112 @@ def _ask(check, path, ask):
 
 
 def submit_photo(check_id, path, now=None, check_fn=None):
-    """Send a photo for a check. Returns (status, message): APPROVED / REJECTED / PENDING, or "error" when it
-    wasn't sent at all (wrong file, no date, wrong period, already used, no API key). Blocks for Claude (seconds).
-    `check_fn` replaces Claude_Vision.check_photo (tests)."""
+    """Send a photo picked in the GUI for a check (Photo_Proof.from_file: a JPEG, its EXIF date is when it was taken).
+    Returns (status, message): APPROVED / REJECTED / PENDING, or "error" when it wasn't sent at all (wrong file, no
+    date, wrong period, already used, no API key). The message may name the check (it's shown on this computer). Blocks
+    for Claude (seconds). `check_fn` replaces Claude_Vision.check_photo (tests)."""
     now = now or datetime.now()
-    ask = check_fn or Claude_Vision.check_photo
-    checks = load_checks(include_deleted=True)
-    check = next((c for c in checks if c["id"] == check_id and c["deleted_at"] is None), None)
+    check = find_check(check_id)
     if check is None:
         return "error", "That check doesn't exist anymore."
     try:
-        image = Photos.open_jpeg(path)
-        taken = Photos.datetime_taken(path, image)
-        image.close()
-        digest = Photos.file_hash(path)
+        photo = Photo_Proof.from_file(path, now)
     except Photos.PhotoError as e:
         return "error", str(e)
-    if taken is None:
-        return "error", NO_DATE_TEXT
-    if taken > now + timedelta(minutes=PHOTO_CHECK_FUTURE_SLACK_MINUTES):
-        return "error", (f"This photo's date ({day_label(taken.date())} {clock(taken)}) is in the future. Check the "
-                         f"date and time on your phone and on this PC.")
+    return _submit(check, photo, check_fn)
+
+
+def submit_discord_photo(check_id, data, sent_at, source_id, check_fn=None):
+    """A photo DMed to the bot for a check (Photo_Proof.from_discord: Discord's time for the message is when it was
+    taken): data its bytes, source_id the attachment's id (the same one again does nothing). Whoever got it from the
+    inbox (Alarm.py, a later feature) decides which check it's for. Returns (status, message) like submit_photo, the
+    message being for a DM (the check's number, never its name), or (None, "") when there's nothing to say. Blocks
+    for Claude."""
+    check = find_check(check_id or "")
+    if check is None:
+        return None, ""
+    if any(s["id"] == f"{DISCORD}-{source_id}" for s in submissions()):
+        return None, ""  # read again (a restart, or the other machine took it)
+    return _submit(check, Photo_Proof.from_discord(data, sent_at, source_id), check_fn)
+
+
+def _submit(check, photo, check_fn):
+    """Every photo for a check goes through these rules, however it came in (Photo_Proof decided when it counts as
+    taken), then to Claude. The answer's wording depends on where it goes: a DM never names the check."""
+    ask = check_fn or Claude_Vision.check_photo
+    dm, taken, now = photo.by_dm, photo.taken, photo.arrived
+    who = f"photo check {check['label']}"
     if taken < check["created_at"]:
-        return "error", (f"This photo was taken {day_label(taken.date())} {clock(taken)}, before photo check "
-                         f"{check['label']} was made. Only photos taken after that count.")
-    subs = submissions()
+        return "error", (f"This photo was taken {day_label(taken.date())} {clock(taken)}, before {who} was made. Only "
+                         f"photos taken after that count.")
+    checks, subs = load_checks(include_deleted=True), submissions()
     first, last, schedule = current_period(check, now)
     label = period_label(first, last)
+    ends = deadline(check, first, last)
+    until = f"You have until {when_text(ends, now.date())}."
     window = alarm_window(check, first, last)
+    if taken.date() < first:
+        if dm:  # sent after the deadline of its own day's period, so it's the next period's turn
+            start, own_schedule = check["segments"][-1]
+            missed = deadline(check, *period_containing(start, own_schedule, taken.date()))
+            return "error", f"Too late: the photo for {who} had to be here before {when_text(missed, now.date())}."
+        return "error", (f"This photo was taken {day_label(taken.date())}, before this period ({label}). A photo "
+                         f"only counts for the period it was taken in, sent before that period's deadline "
+                         f"({when_text(ends, now.date())} for this one); late photos don't count.")
     if window is not None and taken < window[0]:
+        if dm:
+            return "error", (f"Too early: the photo for {who} only counts from {clock(window[0])} (your alarm) to "
+                             f"{clock(window[1])}. Send a new one then.")
         return "error", (f"Photo check {check['label']} is your wake-up alarm: its photo has to be taken and sent "
                          f"between the alarm and {ALARM_PROOF_MINUTES} minutes after it, the next one "
                          f"{day_label(first)} from {clock(window[0])} to {clock(window[1])}. This one was taken "
                          f"{day_label(taken.date())} {clock(taken)}.")
-    if taken.date() < first:
-        return "error", (f"This photo was taken {day_label(taken.date())}, before this period ({label}). A photo "
-                         f"only counts for the period it was taken in, sent before that period's deadline "
-                         f"({when_text(deadline(check, first, last), now.date())} for this one); late photos don't "
-                         f"count.")
-    if taken >= deadline(check, first, last):
+    if taken >= ends:  # only a GUI photo can be taken after its period (a DM is taken when it's sent)
         return "error", (f"This photo was taken {day_label(taken.date())} {clock(taken)}, after this period's "
                          f"deadline. Late photos don't count.")
-    if digest in used_hashes(checks, subs):
-        return "error", ("This exact photo was already sent (or it's a check's example photo). Every photo can be "
+    if photo.digest in used_hashes(checks, subs):
+        if dm:
+            return "error", f"This exact photo was already sent (or it's an example photo). Take a new one. {until}"
+        return "error", ("This exact photo was already sent (or it's an example photo). Every photo can be "
                          "used only once.")
     result = period_result(check, first, last, schedule, subs)
     if result["done"]:
-        return "error", (f"Photo check {check['label']} ({check['name']}) is already done for {label} "
-                         f"({len(result['approved'])} of {result['required']} approved).")
+        done = f"{len(result['approved'])} of {result['required']} approved"
+        return "error", (f"{who[0].upper()}{who[1:]} is already done for {label} ({done})." if dm else
+                         f"Photo check {check['label']} ({check['name']}) is already done for {label} ({done}).")
     if taken.date() in result["approved"] or taken.date() in result["pending"]:
-        return "error", (f"There's already a photo taken {day_label(taken.date())} for this period. Each photo has to "
-                         f"be taken on a different day.")
+        return "error", (f"There's already a photo taken {day_label(taken.date())} for {who if dm else 'this period'}. "
+                         f"Each photo has to be taken on a different day.")
 
     copy_name = _pending_name(now)
     try:
-        os.makedirs(PENDING_DIR, exist_ok=True)
-        shutil.copy2(path, os.path.join(PENDING_DIR, copy_name))
-    except OSError as e:
-        return "error", f"Couldn't read the photo ({type(e).__name__})."
-    entry = {"id": uuid.uuid4().hex, "check": check_id, "device": DEVICE, "submitted_at": _iso(now),
-             "taken_at": _iso(taken), "hash": digest, "status": PENDING, "reason": "", "confidence": None,
-             "checked_at": None, "tries": 1, "pending_file": copy_name}
-    try:
-        verdict = _check_copy(check, entry, ask)
+        Photo_Proof.save_copy(photo, os.path.join(PENDING_DIR, copy_name))
+    except Photos.PhotoError as e:
+        return "error", f"{e} {until}" if dm else str(e)
+    entry = {"id": f"{DISCORD}-{photo.source_id}" if dm else uuid.uuid4().hex, "check": check["id"], "device": DEVICE,
+             "submitted_at": _iso(now), "taken_at": _iso(taken), "hash": photo.digest, "status": PENDING, "reason": "",
+             "confidence": None, "checked_at": None, "tries": 1, "pending_file": copy_name}
+    if dm:
+        entry["source"] = DISCORD
+        log(f"photo check {check['label']}: a photo came in on Discord")
+    try:  # a DM came in on time, so Claude failing isn't the photo's fault: it waits and is checked later
+        verdict = _check_copy(check, entry, ask, keep_always=dm)
     except Claude_Vision.VisionError as e:  # not temporary: nothing was sent
         return "error", f"{e}\n\nThe photo wasn't sent. Fix that and send it again."
+    every = VISION_RETRY_SECONDS // 60
     if verdict is None:
+        if dm:
+            return PENDING, (f"Got it, sent in time at {clock(now)}, but Claude couldn't check it yet ({entry['reason']}) "
+                             f"It's tried again every {every} minutes.")
         return PENDING, (f"{entry['reason']}\n\nThe photo counts as sent at {clock(now)}; the tracker asks Claude again "
-                         f"every {VISION_RETRY_SECONDS // 60} minutes (on this computer, keep it on).")
+                         f"every {every} minutes (on this computer, keep it on).")
     if verdict.approved:
         have = len(result["approved"]) + 1
         progress = (f"{label} is done." if have >= result["required"] else
                     f"{have} of {result['required']} for {label}; the next one has to be taken on a different day.")
-        return APPROVED, f"Approved for {check['name']}. {verdict.reason}\n\n{progress}"
+        return APPROVED, f"Approved for {who if dm else check['name']}. {verdict.reason}\n\n{progress}"
+    if dm:
+        return REJECTED, f"Not accepted for {who}: {verdict.reason}\nSend a new photo. {until}"
     return REJECTED, (f"Not accepted for {check['name']}: {verdict.reason}\n\nThis photo can't be sent again; send "
                       f"a new one.")
 
@@ -996,58 +1030,6 @@ def _check_copy(check, entry, ask, keep_always=False):
     _record(entry)
     log(f"photo check {check['label']}: photo {entry['status']} (confidence {entry['confidence']})")
     return verdict
-
-
-def submit_alarm_photo(check_id, data, sent_at, source_id, check_fn=None):
-    """A photo DMed to the bot for the wake-up alarm: `data` its bytes, sent_at Discord's time for the message,
-    source_id the attachment's id (the same one again does nothing). Returns (status, message) like submit_photo,
-    the message being for a DM (no check names), or (None, "") when there's nothing to say. Blocks for Claude."""
-    ask = check_fn or Claude_Vision.check_photo
-    checks = load_checks(include_deleted=True)
-    check = next((c for c in checks if c["id"] == check_id and c["deleted_at"] is None), None)
-    window = alarm_window(check, sent_at.date(), sent_at.date()) if check is not None else None
-    if window is None:
-        return None, ""
-    day, label = sent_at.date(), f"photo check {check['label']}"
-    until = f"You have until {clock(window[1])}."
-    if sent_at < window[0]:
-        return "error", (f"Too early: the photo for {label} only counts from {clock(window[0])} (your alarm) to "
-                         f"{clock(window[1])}. Send a new one then.")
-    if sent_at >= window[1]:
-        return "error", f"Too late: the photo for {label} had to be here before {clock(window[1])}."
-    subs = submissions()
-    entry_id = f"{DISCORD}-{source_id}"
-    if any(s["id"] == entry_id for s in subs):
-        return None, ""
-    schedule = next((s for f, l, s in periods(check, day) if f == day and l == day), check["schedule"])
-    if period_result(check, day, day, schedule, subs)["done"]:
-        return None, ""
-    digest = hashlib.sha256(data).hexdigest()
-    if digest in used_hashes(checks, subs):
-        return "error", f"This exact photo was already sent (or it's an example photo). Take a new one. {until}"
-    copy_name = _pending_name(sent_at)
-    path = os.path.join(PENDING_DIR, copy_name)
-    os.makedirs(PENDING_DIR, exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(data)
-    try:
-        image = Photos.open_image(path)
-        has_date = Photos.datetime_taken(path, image) is not None
-        image.close()
-    except Photos.PhotoError:
-        _drop_pending_copy(copy_name)
-        return "error", f"That file can't be opened as a photo. {Photos.IPHONE_HINT} {until}"
-    log(f"photo check {check['label']}: a photo came in on Discord ({'with' if has_date else 'without'} its EXIF date)")
-    entry = {"id": entry_id, "check": check_id, "device": DEVICE, "submitted_at": _iso(sent_at),
-             "taken_at": _iso(sent_at), "hash": digest, "status": PENDING, "reason": "", "confidence": None,
-             "checked_at": None, "tries": 1, "pending_file": copy_name, "source": DISCORD}
-    verdict = _check_copy(check, entry, ask, keep_always=True)  # sent in time: a problem here isn't the photo's fault
-    if verdict is None:
-        return PENDING, (f"Got it, sent in time at {clock(sent_at)}, but Claude couldn't check it yet ({entry['reason']}) "
-                         f"It's tried again every {VISION_RETRY_SECONDS // 60} minutes.")
-    if verdict.approved:
-        return APPROVED, f"Approved, {label} is done for today. {verdict.reason}"
-    return REJECTED, f"Not accepted: {verdict.reason}\nSend a new photo. {until}"
 
 
 def retry_pending(now=None, check_fn=None, tell_discord=None):
@@ -1087,7 +1069,8 @@ def retry_pending(now=None, check_fn=None, tell_discord=None):
                 results.append((update["status"], f"{what} was "
                                                   f"{'approved' if verdict.approved else 'not accepted'}: {verdict.reason}"))
         if s.get("source") == DISCORD and update.get("status") in (APPROVED, REJECTED) and tell_discord is not None:
-            tell_discord(f"The photo you sent at {clock(sent) if sent else '?'} was "
+            for_check = f" for photo check {check['label']}" if check else ""  # a DM: its number, never its name
+            tell_discord(f"The photo you sent at {clock(sent) if sent else '?'}{for_check} was "
                          f"{'approved' if update['status'] == APPROVED else 'not accepted'}: {update['reason']}")
         _update(s["id"], update)
         if update.get("status") in (APPROVED, REJECTED):

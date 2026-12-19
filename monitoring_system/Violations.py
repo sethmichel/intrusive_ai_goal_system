@@ -14,14 +14,14 @@ violations and the friend's daily report.
 
 A violation is anything the friend gets told about: a missed or unset work goal, no 5-hour work day in a
 week, a missed photo check period or a costly change to a check (v1.8), an overdue subgoal or no next subgoal
-set in time, the tracker being shut off outside an update window, and opening an update window. The modules
-that judge those (Work_Goals, Photo_Checks, Long_Term_Goals, Run_Guard, Update_Window) call record().
+set in time, going to bed too late or nights without sleep data (v2.0), the tracker being shut off outside an update window, and opening an update window. The modules
+that judge those (Work_Goals, Photo_Checks, Long_Term_Goals, Sleep, Run_Guard, Update_Window) call record().
 
 When a violation is recorded:
   - it's pushed to your phone right away (Pushover), with the same line the friend will see
   - it waits for the next report. Its report time is the first DIGEST_HOUR:00 (9 AM) at or after it happened,
     so yesterday's violations go out this morning (a work goal can still be met at 11:30 PM, and 9 AM is when
-    you and your friend will both see it).
+    you and your friend will both see it). Sleep.py picks its own report time (`due`).
 
 The report: one Discord message a day (Discord_Notifier.py) with every waiting violation whose report time
 has come, grouped by kind, each group under your own words from the Discord info file. It goes out at 9 AM,
@@ -37,8 +37,8 @@ a copy (REPORT_COPY_LABEL): the report, and Claude's joke/poem if it went out. O
 Free pass: a work goal violation for a day you used your free pass on is dropped ("excused") instead of being
 sent; the pass can only be used on the day itself, so by the report it's final. It never excuses photo checks.
 
-The last check before sending: every work goal and photo check period violation in the report is checked again
-against the newest data (Work_Goals.recheck, Photo_Checks.recheck). If it doesn't hold anymore (the other
+The last check before sending: every work goal, photo check period and missing sleep data violation in the report is
+checked again against the newest data (Work_Goals.recheck, Photo_Checks.recheck, Sleep.recheck). If it doesn't hold anymore (the other
 machine's work time or approved photo arrived late), it's taken out ("withdrawn", for good) and the phone gets a note; your
 friend never sees it. Nothing waits for that: it's only a recheck of what's already there.
 
@@ -72,6 +72,9 @@ GOAL = "goal"
 APP_CLOSED = "app"
 UPDATE_WINDOW = "update"
 SYNC_LATE = "sync_late"  # the other machine's data arrived over a day late (Sync_Checks.py)
+BEDTIME = "bedtime"  # v2.0: in bed too late (Sleep.py)
+SLEEP_MISSING = "sleep_missing"  # v2.0: nights in a row without data from the ring (Sleep.py)
+SECRET_SECTIONS = (BEDTIME, SLEEP_MISSING)  # from Oura's data, which is secret: the log never gets their text
 WENT_SILENT = "went_silent"  # the other machine hasn't checked in for a week (Sync_Checks.py)
 
 # report order; each section's intro is your own words from the Discord info file (its key), or the default
@@ -80,6 +83,8 @@ SECTIONS = (
     (PHOTO_CHECK, "photo_check_message", "Photo checks (things I have to prove with a photo an AI checks; "
                                          "each one only goes by its number here):"),
     (ALARM, "alarm_check_message", "Wake-up alarm (I have to send a photo proving I'm up right after my alarm):"),
+    (BEDTIME, "oura_bedtime_message", "Bedtime (my smart ring tracks my sleep):"),
+    (SLEEP_MISSING, "oura_sleep_data_missing_message", "Missing sleep data (I have to wear my smart ring at night):"),
     (LIBRARY, None, "Library visits:"),  # old violations only: no key of its own
     (GOAL, "failed_subgoal_message", "Long-term goal:"),
     (APP_CLOSED, "app_closed_message", "The activity tracker was shut off:"),
@@ -210,15 +215,20 @@ def tracking_start(now=None, create=False):
         return date.fromisoformat(state["tracking_start"])
 
 
+def _log_text(section, text):
+    return "(secret)" if section in SECRET_SECTIONS else text
+
+
 def has(key):
     return any(v.get("key") == key for v in merged_state().get("violations", []))
 
 
-def record(section, key, text, occurred_at, day=None, excusable_by_pass=False, now=None, notify=True):
-    """Record a violation once (`key` makes repeats no-ops), push it to the phone and tell the listener.
+def record(section, key, text, occurred_at, day=None, excusable_by_pass=False, now=None, notify=True, due=None):
+    """Record a violation once (`key` makes repeats no-ops), push it to the phone and tell the listener. `due`: the
+    report it goes in, if not the first one after occurred_at.
     Returns True if it was new."""
     now = now or datetime.now()
-    due = report_time_after(occurred_at)
+    due = due or report_time_after(occurred_at)
     with locked(PATH):
         if has(key):  # on any machine: a late-arriving duplicate isn't recorded (or pushed) twice
             return False
@@ -232,7 +242,7 @@ def record(section, key, text, occurred_at, day=None, excusable_by_pass=False, n
         })
         state["violations"] = violations[-MAX_KEPT:]
         write_json(PATH, state)
-    log(f"violation recorded ({section}): {text}")
+    log(f"violation recorded ({section}): {_log_text(section, text)}")
     when = "your friend's next report" if due <= now else f"your friend's report at {_clock(due)}"
     if notify:
         notify_long(f"Recorded for {when}:\n{text}", priority=1)
@@ -342,6 +352,8 @@ def _recheck(violation, now):
             from Work_Goals import recheck  # here: Work_Goals imports this module
         elif violation.get("section") in PHOTO_SECTIONS:
             from Photo_Checks import recheck  # here: Photo_Checks imports this module
+        elif violation.get("section") == SLEEP_MISSING:
+            from Sleep import recheck  # here: Sleep imports this module
         else:
             return violation.get("text")
         return recheck(violation, now)
@@ -375,14 +387,15 @@ def _send_due_report(now, send, push, send_copy, on_progress):
             if v.get("excusable_by_pass") and v.get("day") in passes:
                 _upsert(state, dict(v, status=EXCUSED))
                 changed = True
-                log(f"violation excused by the free pass: {v.get('text')}")
+                log(f"violation excused by the free pass: {_log_text(v.get('section'), v.get('text'))}")
                 continue
             text = _recheck(v, now)  # the last check: newer data (the other machine's) may undo it
             if text is None:
                 _upsert(state, dict(v, status=WITHDRAWN, withdrawn_at=_iso(now)))
                 changed = True
                 withdrawn.append(v.get("text", ""))
-                log(f"violation withdrawn before the report, newer data shows it didn't happen: {v.get('text')}")
+                log(f"violation withdrawn before the report, newer data shows it didn't happen: "
+                    f"{_log_text(v.get('section'), v.get('text'))}")
                 continue
             if text != v.get("text"):
                 v = dict(v, text=text)

@@ -16,15 +16,21 @@ questions through here (ask), so this knows which bot messages are waiting for a
 bot messages: the alarm asking every 30 minutes is one question, and the bot's answers to you about it are its
 messages too. It's open from when it's asked until its owner closes it (close: answered) or its `until` passes.
 
+Every question wants one kind of answer: TEXT (a time, yes/no) or a PHOTO (any message with an attachment). Any
+feature can ask for a photo, so several can be waiting at once. A photo request can also be declared ahead (expect)
+for a time range, before the bot says anything: the alarm's is open from an hour before the alarm, so a photo sent
+before the bot's "good morning" still finds it.
+
 Which question one of your messages answers -- decided only from Discord, never from what the message says:
-  - a Discord Reply to one of a question's messages: that question (open or not: its owner says what it makes of a
-    late answer).
-  - otherwise, the questions open when you sent it (Discord's time):
-      none -> no question: handlers registered with unasked=True may take it (the alarm takes a time or a photo sent
-              unasked); nobody else sees it.
+  - a Discord Reply to one of a question's messages: that question (open or not, either kind: its owner says what it
+    makes of a late or wrong answer).
+  - otherwise, the open questions of the message's kind (a photo: photo requests; text: text questions) when you sent
+    it (Discord's time):
+      none -> no question: handlers registered with unasked=(that kind) may take it (the alarm takes a time sent
+              unasked); nobody else sees it. A photo nobody asked for gets "I'm not waiting for a photo".
       one  -> that one.
-      more -> nobody handles it. The bot answers that there are N questions waiting and that you have to use Reply on
-              the one you mean, and lists them.
+      more -> nobody handles it. The bot answers that N are waiting and that you have to use Reply on the one you
+              mean, and lists them (a declared request without a message yet gets one, to Reply to).
 A Reply to a bot message that isn't part of any question (a reminder, a report copy, this explanation) counts as no
 Reply at all.
 
@@ -35,7 +41,8 @@ Only the lead machine reads (whoever calls read: Alarm.AlarmBot.tick, AI_Additio
 
 Local state (this machine only), data/accountability/discord_inbox.json:
   {"channel_id", "last_seen_id" (the last message handled), "read_until" (your DMs were read up to here),
-   "questions": {id: {"owner", "key", "label", "opened_at", "until", "closed_at", "messages": [bot message ids]}},
+   "questions": {id: {"owner", "key", "label", "kind", "opened_at", "until", "closed_at",
+                      "messages": [bot message ids]}},
    "explained": [ids of your messages that got the "use Reply" answer]}
 The first read on a machine starts from the alarm's old cursor (alarm_bot.json, before v2.0 had this inbox; remove that once
 both machines have run v2.0), else
@@ -49,8 +56,10 @@ FIRST_READ_DAYS = 2  # a machine that never read your DMs starts this far back a
 KEEP_QUESTION_DAYS = 30  # a question over this long is forgotten (a Reply to it then counts as no Reply)
 KEEP_EXPLAINED = 200
 
+TEXT, PHOTO = "text", "photo"  # what a question wants as its answer
+
 discord = Discord_Notifier
-_handlers = {}  # owner -> (fn(message, question or None, now) -> (done, answer or None), takes unasked messages)
+_handlers = {}  # owner -> (fn(message, question or None, now) -> (done, answer or None), kinds of unasked messages)
 lock = threading.RLock()  # also AI_Addition's: handlers run with it held, so one lock, never two
 _problem = None  # the last reason the DMs couldn't be read (logged once)
 
@@ -87,13 +96,18 @@ def _save(state):
     write_json(PATH, state)
 
 
-def register(owner, handler, unasked=False):
-    """`handler(message, question, now)` handles your messages that answer `owner`'s questions; with unasked, also
-    the ones that answer no question (question None). It returns (done, answer or None); done False = try this
-    message again at the next read. `message`: Discord_Notifier.dm_messages' dict. `question`: {"owner", "key",
-    "open" (whether it was open when you sent it)}."""
+def register(owner, handler, unasked=()):
+    """`handler(message, question, now)` handles your messages that answer `owner`'s questions; and the ones of the
+    kinds in `unasked` (TEXT, PHOTO) that answer no question (question None). It returns (done, answer or None); done
+    False = try this message again at the next read. `message`: Discord_Notifier.dm_messages' dict. `question`:
+    {"owner", "key", "kind", "open" (whether it was open when you sent it)}."""
     with lock:
-        _handlers[owner] = (handler, unasked)
+        _handlers[owner] = (handler, tuple(unasked))
+
+
+def kind_of(message):
+    """PHOTO for a message with an attachment, else TEXT."""
+    return PHOTO if message.get("attachments") else TEXT
 
 
 # ── what the bot says ──
@@ -131,26 +145,43 @@ def download(url):
     return discord.download_attachment(url)
 
 
-def ask(owner, key, label, text, until, now):
+def _new(state, owner, key, label, kind, opens, until, now):
+    """Add question (owner, key) if it isn't there yet. Returns whether it was added."""
+    qid = _qid(owner, key)
+    if qid in state["questions"]:
+        state["questions"][qid].setdefault("kind", kind)  # one stored before questions had kinds
+        return False
+    state["questions"][qid] = {"owner": owner, "key": key, "label": label, "kind": kind, "opened_at": _iso(opens),
+                               "until": _iso(until), "closed_at": None, "messages": []}
+    forget = now - timedelta(days=KEEP_QUESTION_DAYS)
+    state["questions"] = {i: q for i, q in state["questions"].items() if (_end(q) or now) >= forget}
+    return True
+
+
+def ask(owner, key, label, text, until, now, kind=TEXT):
     """Ask you something: post `text` and keep it as question (owner, key) until `until` or close(). Asking the same
-    question again adds a message to it. `label` names it in the "use Reply" answer ("tomorrow's alarm time").
-    Returns the message's id, or None if it wasn't sent (then nothing's open)."""
+    question again (or one declared with expect) adds a message to it. `label` names it in the "use Reply" answer
+    ("tomorrow's alarm time"). Returns the message's id, or None if it wasn't sent (then a new question isn't open)."""
     with lock:
         state = _load()
-        qid = _qid(owner, key)
-        if qid not in state["questions"]:
-            state["questions"][qid] = {"owner": owner, "key": key, "label": label, "opened_at": _iso(now),
-                                       "until": _iso(until), "closed_at": None, "messages": []}
-            forget = now - timedelta(days=KEEP_QUESTION_DAYS)
-            state["questions"] = {i: q for i, q in state["questions"].items() if (_end(q) or now) >= forget}
-            _save(state)
+        added = _new(state, owner, key, label, kind, now, until, now)
+        _save(state)
         message_id = say(text, owner=owner, key=key)
-        if message_id is None:
+        if message_id is None and added:
             state = _load()
-            if not state["questions"].get(qid, {}).get("messages"):
-                state["questions"].pop(qid, None)  # never sent: it isn't waiting for anything
-                _save(state)
+            state["questions"].pop(_qid(owner, key), None)  # never sent: it isn't waiting for anything
+            _save(state)
         return message_id
+
+
+def expect(owner, key, label, opens, until, now, kind=PHOTO):
+    """Declare question (owner, key) open from `opens` to `until` without posting anything (yet): a message of that
+    kind sent in that range finds it like any open question, even one sent before this was called (a DM read late).
+    Calling it again changes nothing (a closed one stays closed); ask() later adds the bot's message to it."""
+    with lock:
+        state = _load()
+        _new(state, owner, key, label, kind, opens, until, now)
+        _save(state)
 
 
 def close(owner, key, at):
@@ -185,26 +216,35 @@ def target(message, questions):
         for qid, question in questions.items():
             if replied_to in question.get("messages", []):
                 return qid, []
-    waiting = [(qid, q) for qid, q in questions.items() if _open_at(q, message["sent_at"])]
+    kind = kind_of(message)
+    waiting = [(qid, q) for qid, q in questions.items()
+               if q.get("kind", TEXT) == kind and _open_at(q, message["sent_at"])]
     if len(waiting) == 1:
         return waiting[0][0], []
-    return None, sorted((q for _, q in waiting), key=lambda q: q["opened_at"]) if len(waiting) > 1 else []
+    return None, sorted(waiting, key=lambda w: w[1]["opened_at"]) if len(waiting) > 1 else []
 
 
 def _explain(message, waiting, answered):
-    """Your message wasn't a Reply while several questions were open: say so, once."""
+    """Your message wasn't a Reply while several questions of its kind were open: say so, once. A question that has no
+    message yet (declared with expect) gets one, so there's something to Reply to."""
     log(f"a Discord message of yours wasn't handled: {len(waiting)} questions were waiting and it wasn't a Reply")
     state = _load()
     if answered or message["id"] in state["explained"]:
         return
-    lines = "\n".join(f"- {q['label']}" for q in waiting)
-    text = (f"I have {len(waiting)} questions waiting for your answer, so I can't tell which one this is for:\n{lines}\n\n"
-            f"Send it again as a **Reply** to the question you're answering (hover over my message and click Reply, "
+    lines = "\n".join(f"- {q['label']}" for _, q in waiting)
+    what = (f"{len(waiting)} photos" if kind_of(message) == PHOTO else
+            f"{len(waiting)} questions waiting for your answer")
+    text = (f"I'm waiting for {what}, so I can't tell which one this is for:\n{lines}\n\n"
+            f"Send it again as a **Reply** to the message it's for (hover over my message and click Reply, "
             f"or long-press it on your phone). I didn't do anything with this message.")
     if say(text, reply_to=message["id"]):
         state = _load()
         state["explained"] = (state["explained"] + [message["id"]])[-KEEP_EXPLAINED:]
         _save(state)
+        for _, q in waiting:
+            if not q.get("messages"):
+                say(f"{q['label'][0].upper()}{q['label'][1:]}: Reply to this message with it.",
+                    owner=q["owner"], key=q["key"])
 
 
 def _handle(message, now, answered):
@@ -215,13 +255,16 @@ def _handle(message, now, answered):
         _explain(message, waiting, answered)
         return True
     if qid is None:
-        handlers = [(owner, fn) for owner, (fn, unasked) in _handlers.items() if unasked]
+        handlers = [(owner, fn) for owner, (fn, unasked) in _handlers.items() if kind_of(message) in unasked]
         question = None
+        if not handlers and kind_of(message) == PHOTO and not answered:
+            say("I'm not waiting for a photo right now, so I didn't do anything with this one.", reply_to=message["id"])
     else:
         q = questions[qid]
         handler = _handlers.get(q["owner"])
         handlers = [(q["owner"], handler[0])] if handler else []
-        question = {"owner": q["owner"], "key": q["key"], "open": _open_at(q, message["sent_at"])}
+        question = {"owner": q["owner"], "key": q["key"], "kind": q.get("kind", TEXT),
+                    "open": _open_at(q, message["sent_at"])}
     for owner, fn in handlers:
         done, answer = fn(message, question, now)
         if not done:

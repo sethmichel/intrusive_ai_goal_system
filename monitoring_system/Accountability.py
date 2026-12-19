@@ -5,11 +5,14 @@ from datetime import datetime, time as dtime, timedelta
 
 import AI_Addition
 import Alarm
+import Discord_Inbox
 import Discord_Notifier
 import Long_Term_Goals
+import Oura_Data
 import Photo_Checks
 import Photos
 import Report_Wake
+import Sleep
 import Sync
 import Sync_Checks
 import Update_Window
@@ -30,7 +33,8 @@ the tracker's side of v1.6's accountability rules, run from Computer_Tracker.py:
     network never stalls the tracker loop; a run still going makes the next call a no-op):
       1. announces update windows that ended
       (then the wake-up alarm, Alarm.py: reads your Discord messages and reminds you of / asks for tomorrow's alarm, before judging)
-      2. judges finished days and deadlines: Work_Goals.judge, Photo_Checks.judge, Long_Term_Goals.judge (each
+      (and the Oura ring's newest data, Oura_Data.tick, the PC only: it's judged right after)
+      2. judges finished days and deadlines: Work_Goals.judge, Photo_Checks.judge, Long_Term_Goals.judge, Sleep.judge (each
          violation goes to Violations.record: phone push + a popup here); a missed photo check period in beta
          is only a popup
       3. photo check reminders (Photo_Checks.reminders: a popup with "Choose photo…" at every
@@ -125,17 +129,25 @@ class Accountability:
                 self.alarm.tick(now)
             except Exception:
                 log(f"WARNING: wake-up alarm check failed:\n{traceback.format_exc()}")
+            try:  # last night's sleep too
+                Oura_Data.tick(now)
+            except Exception:
+                log(f"WARNING: the Oura import failed:\n{traceback.format_exc()}")
             judging = Sync.can_judge(now)
             self._log_judging(judging, now)
             beta_misses = []
             if judging:
-                for judge in (Work_Goals.judge, Photo_Checks.judge, Alarm.judge, Long_Term_Goals.judge):
+                for judge in (Work_Goals.judge, Photo_Checks.judge, Alarm.judge, Long_Term_Goals.judge, Sleep.judge):
                     try:
                         found = judge(now)
                         if judge is Photo_Checks.judge:
                             beta_misses = found or []
                     except Exception:
                         log(f"WARNING: {judge.__module__}.judge failed:\n{traceback.format_exc()}")
+                try:  # the bot asks you to sync the ring if last night isn't there
+                    Sleep.remind(now)
+                except Exception:
+                    log(f"WARNING: the sleep data reminder failed:\n{traceback.format_exc()}")
             self.flush_popups()
             self._beta_miss_popups(now, beta_misses)
             try:
@@ -146,7 +158,7 @@ class Accountability:
             if time.monotonic() - self._last_retry >= VISION_RETRY_SECONDS / 2:
                 self._last_retry = time.monotonic()
                 try:
-                    for status, message in Photo_Checks.retry_pending(now, tell_discord=self.alarm.tell):
+                    for status, message in Photo_Checks.retry_pending(now, tell_discord=Discord_Inbox.say):
                         self.ui.call(self.ui.show_message, "Photo check", message)
                 except Exception:
                     log(f"WARNING: photo check retry failed:\n{traceback.format_exc()}")

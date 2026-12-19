@@ -18,11 +18,11 @@ from Config import (
     WORK_PUSH_SKIP_LOGIN_MINUTES,
     WORK_PUSH_STUCK_AFTER_MINUTES,
 )
+from Free_Time import clock, cutoff
 from Gui_Launcher import open_gui
 from Json_Files import locked, read_json, write_json
 from Tracker import is_locked, seconds_since_last_input
 from Work_Mode import session_seconds_since
-from YouTube import clock, cutoff
 
 '''
 pushing you to enter work mode in the morning (v1.8 step j). Not a violation: nothing here is reported.
@@ -36,8 +36,8 @@ until one work mode session has WORK_PUSH_SESSION_MINUTES (30) counted minutes. 
 sessions aren't added together: quitting early starts the 30 minutes over. While work mode is on (paused too: it has
 its own window) nothing is shown. Until it's done, the "End work mode?" window says how much is left (stop_note).
 
-Nothing at all from the freedom cutoff (Config.FREE_TIME_FROM_HOUR) on, on a day whose first login is within
-WORK_PUSH_SKIP_LOGIN_MINUTES of it, or on a free pass day.
+Nothing at all from the day's freedom cutoff (Free_Time.cutoff) on, on a day whose first login is within
+WORK_PUSH_SKIP_LOGIN_MINUTES of it, or on a free pass day. So never on a Saturday, whose cutoff is 5 AM.
 
 The times come from the clock, so a PC that slept through the popups goes straight to the corner window.
 

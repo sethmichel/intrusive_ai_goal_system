@@ -1,5 +1,5 @@
 """
-v1.7 video games (monitoring_system/Games.py): games blocked until the freedom cutoff, the daily / weekly limits, the
+v1.7 video games (monitoring_system/Games.py): games blocked from 11 PM until the freedom cutoff, the daily / weekly limits, the
 warnings, the cut-off warning, and the one-way games list. The limits and hours come from Config.py, so changing them
 there doesn't break this test.
 
@@ -28,9 +28,10 @@ sys.path.insert(0, os.path.join(REPO, "monitoring_system"))
 from datetime import datetime, timedelta  # noqa: E402
 
 import Games  # noqa: E402
+from Free_Time import clock, cutoff as free_from_on  # noqa: E402
 from Config import (  # noqa: E402
     CATEGORIZING_ITEMS_PATH,
-    FREE_TIME_FROM_HOUR,
+    GAME_BLOCKED_FROM_HOUR,
     GAME_CUTOFF_WARNING_MINUTES,
     GAME_DAILY_LIMIT_HOURS,
     GAME_DAILY_WARN_EVERY_MINUTES,
@@ -92,8 +93,8 @@ check("an app in the Games category counts", Games.is_game(LISTED_GAME))
 check("a work app doesn't", not Games.is_game(WORK_APP))
 check("the Steam client doesn't", not Games.is_game(STEAM_CLIENT))
 
-free_from = datetime(2026, 12, 7, FREE_TIME_FROM_HOUR)
-free_label = Games._clock(free_from)
+free_from = free_from_on(datetime(2026, 12, 7).date())  # a Monday
+free_label = clock(free_from)
 print(f"before {free_label}: blocked, closed, no time counted")
 ui = FakeUI()
 guard = Games.GameGuard(ui)
@@ -110,7 +111,7 @@ print(f"daily limit: warnings at {', '.join(warn_labels)}, {GAME_CUTOFF_WARNING_
       f"blocked at {limit_label}")
 closed.clear()
 limit_at = free_from + timedelta(seconds=DAILY_LIMIT)
-check("(test setup) the daily limit is reached before midnight", limit_at.date() == free_from.date(), limit_at)
+check("(test setup) the daily limit is reached before the night", limit_at < Games.night_start(free_from.date()), limit_at)
 blocked, end = play(guard, STEAM_GAME, free_from, DAILY_LIMIT / 60 + 5)
 check(f"blocked once {limit_label} were played",
       blocked and 0 <= (blocked[0][0] - limit_at).total_seconds() <= POLL, blocked[:1])
@@ -144,7 +145,7 @@ Games._append_csv(Games.TIME_PATH, Games.TIME_COLUMNS, [
     ["2026-12-06", "2026-12-06T14:00:00", "2026-12-06T15:58:00", 7080.0, "x"],
 ])
 # week of Sun 12/6: what was played on 12/7 above + 5 x 2h + 1h58; the weekly limit itself is checked with numbers
-saturday = datetime(2026, 12, 12, FREE_TIME_FROM_HOUR)
+saturday = datetime(2026, 12, 12, 15)
 today, week = Games.totals(datetime(2026, 12, 12, 17))
 check("this week's total (Sun-Sat, both machines)", abs(week - (played + 7200 * 5 + 7080)) <= POLL, week)
 reason = Games.block_reason(saturday, 0, WEEKLY_LIMIT)
@@ -154,15 +155,34 @@ left, kind, _ = Games.next_cutoff(saturday, 0, WEEKLY_LIMIT - 240)
 check("4 minutes before the weekly limit, it's the next cut-off", kind == "weekly" and abs(left - 240) < 1, (left, kind))
 check("next week starts from zero", Games.totals(datetime(2026, 12, 13, 15))[1] == 0)
 
-print(f"midnight: {GAME_CUTOFF_WARNING_MINUTES}-minute warning before the block until {free_label} starts")
+night = Games.night_start(datetime(2026, 12, 14).date())
+night_label = clock(night)
+print(f"the night: {GAME_CUTOFF_WARNING_MINUTES}-minute warning before the block from {night_label} until {free_label}")
 ui2 = FakeUI()
 guard2 = Games.GameGuard(ui2)
-blocked, _ = play(guard2, LISTED_GAME, datetime(2026, 12, 14, 23, 50), 12)
+blocked, _ = play(guard2, LISTED_GAME, night - timedelta(minutes=10), 12)
 cutoff = [m for t, m in ui2.messages if t == "Save your game"]
-check(f"warned {GAME_CUTOFF_WARNING_MINUTES} minutes before midnight", len(cutoff) == 1 and "midnight" in cutoff[0], ui2.messages)
-check("blocked at midnight", blocked and blocked[0][0] == datetime(2026, 12, 15, 0, 0), blocked[:1])
-check("the time before midnight counted on its own day", 590 <= Games.totals(datetime(2026, 12, 14, 23, 59))[0] <= 630,
-      Games.totals(datetime(2026, 12, 14, 23, 59)))
+check(f"warned {GAME_CUTOFF_WARNING_MINUTES} minutes before it", len(cutoff) == 1 and f"At {night_label} " in cutoff[0]
+      and f"{free_label} tomorrow" in cutoff[0], ui2.messages)
+check("blocked from then", blocked and blocked[0][0] == night, blocked[:1])
+check("...and it says until when", f"{free_label} tomorrow" in blocked[0][1][0], blocked[0][1])
+check("the time before it counted", 590 <= Games.totals(night)[0] <= 610, Games.totals(night))
+check("still blocked after midnight", Games.block_reason(datetime(2026, 12, 15, 0, 30), 0, 0) is not None)
+check("the hour is the one in Config", night.hour == GAME_BLOCKED_FROM_HOUR)
+
+print("Saturday's own cutoff (5 AM)")
+sat_from = free_from_on(datetime(2026, 12, 12).date())
+check("Saturday starts at 5 AM", sat_from == datetime(2026, 12, 12, 5), sat_from)
+friday_night = Games.block_reason(datetime(2026, 12, 11, 23, 30), 0, 0)
+check("Friday night: blocked until Saturday's", friday_night and "5:00 AM tomorrow" in friday_night[0], friday_night)
+check("just before 5 AM on Saturday: blocked", Games.block_reason(sat_from - timedelta(minutes=1), 0, 0) is not None)
+check("5 AM and noon on Saturday: allowed", Games.block_reason(sat_from, 0, 0) is None
+      and Games.block_reason(datetime(2026, 12, 12, 12), 0, 0) is None)
+used_up = Games.block_reason(datetime(2026, 12, 12, 12), DAILY_LIMIT, 0)
+check("the daily limit still counts on Saturday", used_up and "2:00 PM tomorrow" in used_up[1], used_up)
+saturday_night = Games.block_reason(datetime(2026, 12, 12, 23, 0), 0, 0)
+check("Saturday night: blocked until Sunday 2 PM", saturday_night and "2:00 PM tomorrow" in saturday_night[0], saturday_night)
+check("Sunday morning: blocked", Games.block_reason(datetime(2026, 12, 13, 12), 0, 0) is not None)
 
 print()
 print(f"{sum(results)} of {len(results)} passed")

@@ -14,10 +14,10 @@ You'll need to inspect the code base before using to confirm exactly what does a
 - **Web monitoring**: A browser extension reports all URLs the user visits and categorizes them. It also blocks anything the user has put in the block list.
 - **App monitoring**: The program reports all apps the user uses and categorizes them.
 - **Web/app limiting**: The user can block apps and websites during certain times of the day or set daily and weekly limits on them.
-- **Basic goal system**: Record long-term goals and subgoals. Subgoals have due dates the user must meet. The user checks a subgoal off when it's done, or submits a photo to an AI to prove it.
+- **Basic goal system**: Record long-term goals and subgoals. Subgoals have due dates the user must meet. The user proves a subgoal is done with an image an AI checks.
 - **Work goals**: The user is required to reach a certain number of hours of work mode per day.
 - **Photo checks**: Make your own checks for anything you can prove with a photo (go to the library every week, walk on the treadmill, the gym...): just give it a name, frequency, due time, example of a good and bad photo, and a prompt. it'll confirm  you have a good prompt via an ai check, and check your prompt against your test photos - then it's good.
-- **alarm system**: link one of the photo checks to an alarm and have its check due time change to be due within 10 minutes of the alarm. send you photo proof to the discord bot (to make it easy). The discord bot will message you starting 7pm asking for your alarm time.
+- **alarm system**: link one of the photo checks to an alarm and have its check due time change to be due within 15 minutes of the alarm. send you photo proof to the discord bot (to make it easy). The discord bot will message you starting 7pm asking for your alarm time.
 - **Pomodoro timer**: Set times and custom times. It works with work mode by self-pausing and self-resuming.
 - **Violation reports**: If the user tries to cheat or does not meet a requirement, the program will create a message to send to someone the user chooses on Discord, such as an accountability friend. The message will say what the violation is. All messages are queued and sent at 9 am to avoid spam.
 - **violation report joke or poem**: Optional: an AI is used to make a joke or poem relating to the violations that's also sent. You have to approve this via the discord bot to have it sent. otherwise it's not sent.
@@ -31,7 +31,7 @@ You'll need to inspect the code base before using to confirm exactly what does a
 ## Layout
 
 - `monitoring_system/` — the tracker, blocking, work mode, and accountability rules
-- `gui/app.py` — the local GUI (run with `python RUN_GUI.py`)
+- `gui/` — the local GUI, one file per screen; `gui/app.py` is the window (run with `python RUN_GUI.py`)
 - `computer_app/` — tray app that runs the tracker at login; builds `ActivityTracker.exe`
 - `RUN_ME.py` — runs the tracker in a terminal for testing
 - `UPDATE_WINDOW.py` — `start | end | status` for update windows (stopping the tracker outside one is reported)
@@ -69,7 +69,7 @@ Secret files (API keys, goals, block list, allow list) live in a folder outside 
 - This has pretty extreme access to your computer, so everything is treated as super secret on the level of api keys. Even stuff like the names of goals or the names of photo checks aren't revealed anywhere except the gui (their names aren't in the violation report for example)
 
 ## Key Variables
-- freedom time variable: Used by multiple features to basically mean the user is free to do what they want from that point on. in a sense, the system goes from strict control, to loose control at this time. For example, the system might block video games until this time, or push the user to enter work mode before this time.
+- freedom time variable: Used by multiple features to basically mean the user is free to do what they want from that point on. in a sense, the system goes from strict control, to loose control at this time. For example, the system might block video games until this time, or push the user to enter work mode before this time. Each weekday can have its own (Saturday's is 5 AM).
 
 - Time waster variables: you can set time limits on general things so the app ends them automatically once the time is hit. it should give warnings 30 minutes before and then every so often from the time limit. for example: a youtube or video game time limit. These are always on, outside of work mode, and are not turned off by the freedom time variable.
 
@@ -77,6 +77,9 @@ Secret files (API keys, goals, block list, allow list) live in a folder outside 
 - a week is sunday to saturday. it's not a rolling 7 day window
 - violations queue together and are sent as one message at the report time. this prevents spam
 - if there's no violation to send, the friend doesn't get a message at all.
+- a photo sent over discord has no metadata carried with it.
+- 2 exactly the same photos sent over discord have exactly the same byte pattern. so discord doesn't edit them in any way
+- the same photo will hash different if sent over discord vs uploaded in the gui
 
 ## setup
 - discord
@@ -209,6 +212,7 @@ Secret files (API keys, goals, block list, allow list) live in a folder outside 
 - the bot is used by a lot of other features as the main way to communicate with you (also it uses popups on your computer).
 - the code handles there being multiple pending questions by requiring you to use the discord respond feature if there are multiple messages. if there's only 1 message then you don't need to use the reply function
 - bot only responds in set periods for functions. you can't chat with it, and you can't do any commands to bring it online. it's only looking at your chat with it when it needs a responce to something.
+- for the wake up alarm only: it will close discord if it's open on your computer before sending the alarm message. the reason is if discord is open on your computer then the message will not do a phone sound or banner because it thinks your at your computer.
 
 ## pc vs laptops and multi-machine use
 - the code is setup to have a pc as its main machine. pc's are easier to work with than laptops. You'd need to edit the code to have it use only laptop(s).

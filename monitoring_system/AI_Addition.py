@@ -5,7 +5,7 @@ import Discord_Inbox
 import Discord_Notifier
 from App_Log import log
 from Config import (ACCOUNTABILITY_DIR, AI_ADDITION_ASK_MINUTES_BEFORE, AI_ADDITION_ENABLED, AI_ADDITION_MODEL,
-                    DIGEST_HOUR)
+                    ALARM_PROOF_MINUTES, DIGEST_HOUR)
 from Json_Files import read_json, write_json
 
 '''
@@ -42,7 +42,7 @@ OWNER = "ai_addition"  # its question in Discord_Inbox: the slot's date
 LABEL = "whether to add Claude's joke/poem to the friend's report (yes or no)"
 ANSWER_HOURS = 2  # the question is over this long after DIGEST_HOUR even if the report never went out
 
-SYSTEM_PROMPT = """You write a short add-on to a daily accountability report. The person ("I"/"me" in the report) \
+SYSTEM_PROMPT = f"""You write a short add-on to a daily accountability report. The person ("I"/"me" in the report) \
 built a program on their own computers to make themselves work more and procrastinate less, and asked a friend to \
 hold them to it. They chose to have you add something fun after the report, which their friend will read.
 
@@ -54,7 +54,7 @@ away doesn't count.
 - Every day they must set a work goal of at least 3 hours of work mode time and then meet it. Every week (Sunday \
 to Saturday) needs at least one 5-hour work day.
 - They have "photo checks": things they must prove on a schedule (every day, week or month) with a photo that an AI checks. The report only gives each check a number; don't guess what they are.
-- One photo check can be their wake-up alarm: within 10 minutes of the alarm they must send a photo proving they're up and out of bed.
+- One photo check can be their wake-up alarm: within {ALARM_PROOF_MINUTES} minutes of the alarm they must send a photo proving they're up and out of bed.
 - They have a long-term personal goal broken into subgoals with deadlines, each proven with an image an AI checks. \
 The report never says what the goal is; don't guess at it.
 - They jokingly call the program their "malware". It isn't: they wrote it, for themselves.

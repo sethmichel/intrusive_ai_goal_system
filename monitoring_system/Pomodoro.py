@@ -10,7 +10,7 @@ from Json_Files import write_json
 
 '''
 the pomodoro timer (v1.7), a quality-of-life tool: no rules, nothing reported. It runs in the tracker, so it keeps
-going (and rings) with the GUI window closed; the GUI (gui/app.py, Pomodoro screen) only asks it over the local
+going (and rings) with the GUI window closed; the GUI (gui/pomodoro_screen.py) only asks it over the local
 server (Server.py: /pomodoro/start?seconds=N, /pomodoro/pause, /pomodoro/resume, /pomodoro/cancel; its status rides
 along in /work_mode/status).
 

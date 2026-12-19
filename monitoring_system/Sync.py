@@ -55,6 +55,8 @@ laptop/) and reads both, so Drive never sees two machines editing one file (no c
     game_time.csv           time a game was in front (Games.py, v1.7)
     games_list.json         apps known to be games (Games.py, v1.7)
     settings.json           toggles both machines share (Settings.py, v1.7)
+    oura_data_SECRETS.json     sleep and activity from the Oura ring, written by the PC only (Oura_Data.py, v2.0)
+    gym_sessions_SECRETS.json  gym sessions and Claude's answers, no photos kept (Gym_Sessions.py, v2.0)
     migration.json          when this machine's old local data was copied in (migrate())
 Everything else stays local (data/ and the Secrets folder): live work mode state, run records, update windows,
 activity CSVs and summaries, and every file in Secrets.
@@ -96,6 +98,9 @@ PHOTO_CHECK_SUBMISSIONS = "photo_check_submissions_SECRETS.json"
 PHOTO_CHECK_SAMPLES = "photo_check_samples_SECRETS"
 FIRST_LOGINS = "first_logins.json"  # v1.8: the first login of each day (Work_Push.py)
 ALARM = "alarm.json"  # v1.8: which check the wake-up alarm is linked to, and every alarm time (Alarm_Times.py)
+# v2.0: health data is personal, hence _SECRETS
+OURA_DATA = "oura_data_SECRETS.json"  # Oura_Data.py (only the PC writes one)
+GYM_SESSIONS = "gym_sessions_SECRETS.json"  # Gym_Sessions.py
 STATUS_DAYS_KEPT = 120
 
 

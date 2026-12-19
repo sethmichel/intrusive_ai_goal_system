@@ -11,6 +11,7 @@ from Blocked_Content import is_blocked_name, load_blocked_items
 from Config import (
     CATEGORIZING_ITEMS_PATH,
     DATA_DIR,
+    GAME_BLOCKED_FROM_HOUR,
     GAME_CLOSE_BLOCKED,
     GAME_CLOSE_GRACE_SECONDS,
     GAME_CUTOFF_WARNING_MINUTES,
@@ -21,11 +22,11 @@ from Config import (
     GAME_WEEKLY_LIMIT_HOURS,
     GAME_WEEKLY_WARN_EVERY_MINUTES,
     GAME_WEEKLY_WARN_HOURS,
-    FREE_TIME_FROM_HOUR,
     GAMES_CATEGORY,
     NOT_GAMES,
     WEEK_FIRST_WEEKDAY,
 )
+from Free_Time import clock, cutoff, cutoff_rule, hour_text
 from Json_Files import locked, read_json, write_json
 from Tracker import is_browser, is_windows_app
 from Work_Mode import TIME_COLUMNS, _append_csv, logged_seconds_by_day, split_at_midnight
@@ -41,12 +42,13 @@ another category doesn't stop it counting. Config.NOT_GAMES (the Steam client an
 Websites in the Games category (guides, wikis) aren't games here.
 
 Rules, checked every poll for the app in front (GameGuard.police):
-  - every game is blocked from midnight until FREE_TIME_FROM_HOUR (2 PM, the freedom cutoff), every day
-  - GAME_DAILY_LIMIT_HOURS (2h) of game time a day: then blocked until midnight (and then until 2 PM)
+  - every game is blocked from GAME_BLOCKED_FROM_HOUR (11 PM) until the next day's freedom cutoff
+    (Free_Time.cutoff: 2 PM, 5 AM on Saturdays), every day
+  - GAME_DAILY_LIMIT_HOURS (3.5h) of game time a day: then blocked until the next day's freedom cutoff
   - GAME_WEEKLY_LIMIT_HOURS (20h) a week (Sunday to Saturday): then blocked until the week is over
-  - popups: at GAME_DAILY_WARN_HOURS (1.5h) and every GAME_DAILY_WARN_EVERY_MINUTES after; at
+  - popups: at GAME_DAILY_WARN_HOURS (3h) and every GAME_DAILY_WARN_EVERY_MINUTES after; at
     GAME_WEEKLY_WARN_HOURS (15h) and every GAME_WEEKLY_WARN_EVERY_MINUTES after; and GAME_CUTOFF_WARNING_MINUTES
-    (5 min) before any cut-off (a limit, or midnight), so the game can be saved.
+    (5 min) before any cut-off (a limit, or 11 PM), so the game can be saved.
   - a blocked game in front gets the block overlay, and with GAME_CLOSE_BLOCKED it's asked to close (like its
     X) and force-closed GAME_CLOSE_GRACE_SECONDS later.
 Only the game in front counts (one behind another window doesn't, which basically never happens).
@@ -75,10 +77,6 @@ _known_lock = threading.Lock()
 def format_hm(seconds):
     minutes = int(seconds) // 60
     return f"{minutes // 60}h {minutes % 60:02d}m"
-
-
-def _clock(moment):
-    return f"{moment.hour % 12 or 12}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
 
 
 def week_start(d):
@@ -182,33 +180,41 @@ def totals(now, live=None):
     return by_day.get(now.date(), 0.0), week
 
 
+def night_start(day):
+    """When games get blocked for the night on `day`."""
+    return datetime.combine(day, dtime(GAME_BLOCKED_FROM_HOUR))
+
+
 def block_reason(now, today_seconds, week_seconds):
     """(headline, detail) if games are blocked right now, else None."""
-    if now.hour < FREE_TIME_FROM_HOUR:
-        cutoff = _clock(datetime.combine(now.date(), dtime(FREE_TIME_FROM_HOUR)))
-        return (f"Games are blocked until {cutoff}",
-                f"Every game is blocked from midnight until {cutoff}, every day. Mornings are for work.")
+    tomorrow = now.date() + timedelta(days=1)
+    night = now >= night_start(now.date())
+    if night or now < cutoff(now.date()):
+        until = f"{clock(cutoff(tomorrow))} tomorrow" if night else clock(cutoff(now.date()))
+        return (f"Games are blocked until {until}",
+                f"Every game is blocked from {hour_text(GAME_BLOCKED_FROM_HOUR)} until {cutoff_rule()} the next day. "
+                f"{'Nights are for sleep.' if night else 'Mornings are for work.'}")
     if week_seconds >= GAME_WEEKLY_LIMIT_HOURS * 3600:
         next_week = week_start(now.date()) + timedelta(weeks=1)
         return ("This week's game time is used up",
                 f"{format_hm(week_seconds)} of games this week (the limit is {GAME_WEEKLY_LIMIT_HOURS}h). Games are "
                 f"blocked until the week is over: {next_week:%a} {next_week.month}/{next_week.day}, after "
-                f"{allowed_from_label()}.")
+                f"{clock(cutoff(next_week))}.")
     if today_seconds >= GAME_DAILY_LIMIT_HOURS * 3600:
         return ("Today's game time is used up",
                 f"{format_hm(today_seconds)} of games today (the limit is {GAME_DAILY_LIMIT_HOURS}h). Games are "
-                f"blocked until midnight, and then until {allowed_from_label()}.")
+                f"blocked until {clock(cutoff(tomorrow))} tomorrow.")
     return None
 
 
 def next_cutoff(now, today_seconds, week_seconds):
     """(seconds until games get blocked if the game keeps going, kind, what happens) for the earliest cut-off:
-    the daily limit, the weekly limit, or midnight (the 2 PM rule starts)."""
-    midnight = datetime.combine(now.date() + timedelta(days=1), dtime.min)
+    the daily limit, the weekly limit, or the night (GAME_BLOCKED_FROM_HOUR)."""
+    until = clock(cutoff(now.date() + timedelta(days=1)))
     options = [
         (GAME_DAILY_LIMIT_HOURS * 3600 - today_seconds, "daily", "today's game time is used up"),
         (GAME_WEEKLY_LIMIT_HOURS * 3600 - week_seconds, "weekly", "this week's game time is used up"),
-        ((midnight - now).total_seconds(), "midnight", f"games are blocked from midnight until {allowed_from_label()}"),
+        ((night_start(now.date()) - now).total_seconds(), "night", f"games are blocked until {until} tomorrow"),
     ]
     return min(options, key=lambda o: o[0])
 
@@ -222,14 +228,13 @@ def status(now=None):
             "daily_limit": GAME_DAILY_LIMIT_HOURS * 3600, "weekly_limit": GAME_WEEKLY_LIMIT_HOURS * 3600}
 
 
-def allowed_from_label():
-    return f"{FREE_TIME_FROM_HOUR % 12 or 12} {'AM' if FREE_TIME_FROM_HOUR < 12 else 'PM'}"
+def blocked_hours_text():
+    return f"Games are blocked every day from {hour_text(GAME_BLOCKED_FROM_HOUR)} until {cutoff_rule()}."
 
 
 def rules_text():
-    return (f"Games are blocked before {allowed_from_label()}, after {GAME_DAILY_LIMIT_HOURS:g} hours in a day "
-            f"(until midnight) and after {GAME_WEEKLY_LIMIT_HOURS:g} hours in a week (Sunday to Saturday). Not a rule "
-            f"for your friend: a blocked game is just closed.")
+    return (f"Games are also blocked after {GAME_DAILY_LIMIT_HOURS:g} hours in a day (for the rest of it) and after "
+            f"{GAME_WEEKLY_LIMIT_HOURS:g} hours in a week (Sunday to Saturday). Not a rule for your friend: a blocked game is just closed.")
 
 
 def close_game(process_name):
@@ -353,7 +358,7 @@ class GameGuard:
             if key not in self._warned:
                 keys.append(key)
                 lines.append(f"You've played {format_hm(today)} of games today. The limit is "
-                             f"{GAME_DAILY_LIMIT_HOURS}h, then games are blocked until midnight.")
+                             f"{GAME_DAILY_LIMIT_HOURS}h, then games are blocked for the rest of the day.")
         warn_at = GAME_WEEKLY_WARN_HOURS * 3600
         if week >= warn_at:
             key = f"weekly-{week_start(now.date())}-{int((week - warn_at) // (GAME_WEEKLY_WARN_EVERY_MINUTES * 60))}"
@@ -369,10 +374,10 @@ class GameGuard:
                 minutes = max(1, int(left // 60 + (1 if left % 60 else 0)))
                 at = now + timedelta(seconds=left)
                 lines.insert(0, f"{minutes} minute{'s' if minutes != 1 else ''} left: save your game now. At "
-                                f"{_clock(at)} {what}{', and the game will be closed' if GAME_CLOSE_BLOCKED else ''}.")
+                                f"{clock(at)} {what}{', and the game will be closed' if GAME_CLOSE_BLOCKED else ''}.")
         if not keys:
             return
         self._warned.update(keys)
-        cutoff = any(k.startswith("cutoff-") for k in keys)
+        save_now = any(k.startswith("cutoff-") for k in keys)
         log(f"games: warning shown ({', '.join(keys)})")
-        self.ui.call(self.ui.show_message, "Save your game" if cutoff else "Game time", "\n\n".join(lines))
+        self.ui.call(self.ui.show_message, "Save your game" if save_now else "Game time", "\n\n".join(lines))
